@@ -1,0 +1,12 @@
+{
+  "default_profile": "fovea-adaptive",
+  "temperatures": {
+    "ut1": 0.70,
+    "ut2": 0.75,
+    "ut3": 0.75,
+    "ut4": 0.75
+  },
+  "adaptive_exit_threshold": 0.95,
+  "fast_exit_threshold": 0.85,
+  "fitted_on": "held-out realistic validation split (n=1,001, zero benchmark overlap)"
+}
