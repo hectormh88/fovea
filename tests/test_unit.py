@@ -9,7 +9,8 @@ import torch.nn as nn
 
 from fovea.facts import extract_facts, extract_question_facts
 from fovea.fp8 import FP8Linear, is_fp8_supported
-from fovea.metrics import compute_metrics, fit_temperature_on_dev
+from fovea.metrics import compute_metrics, effective_temperature, fit_calibration_on_dev, fit_temperature_on_dev
+from fovea.model import LoopedPrefixCache, LoopedPrefixEntry
 from fovea.types import DecisionOutput, calibrated_probs, normalize_question
 
 
@@ -82,6 +83,40 @@ class TestMetrics(unittest.TestCase):
         t = fit_temperature_on_dev(lgs, labs, exps)
         self.assertGreaterEqual(t, 0.40)
         self.assertLessEqual(t, 2.00)
+
+    def test_effective_temperature_and_calibration_fit(self):
+        self.assertAlmostEqual(effective_temperature(0.8, 256, length_alpha=0.2, length_pivot=512), 0.8, places=6)
+        self.assertGreater(effective_temperature(0.8, 2048, length_alpha=0.2, length_pivot=512), 0.8)
+        lgs = {
+            1: [[1.0, 0.0], [0.0, 1.0]] * 12,
+            2: [[2.5, 0.0], [0.0, 2.5]] * 12,
+        }
+        labs = [["no", "yes"]] * 24
+        exps = ["no", "yes"] * 12
+        qtypes = ["noul"] * 24
+        lens = [200, 1500] * 12
+        cal = fit_calibration_on_dev(lgs, labs, exps, qtypes, lens)
+        self.assertIn("temperatures", cal)
+        self.assertIn("per_type_temperatures", cal)
+        self.assertIn("noul", cal["per_type_temperatures"])
+        self.assertIn("length_alpha", cal)
+
+
+class TestPrefixCacheUnit(unittest.TestCase):
+    def test_lru_eviction_and_token_budget(self):
+        cache = LoopedPrefixCache(max_entries=2, max_total_tokens=500)
+        e1 = LoopedPrefixEntry(prefix_len=200, h_in=torch.zeros(1))
+        e2 = LoopedPrefixEntry(prefix_len=200, h_in=torch.zeros(1))
+        e3 = LoopedPrefixEntry(prefix_len=200, h_in=torch.zeros(1))
+        cache.put((1,), e1)
+        cache.put((2,), e2)
+        self.assertIsNotNone(cache.get((1,)))  # touch (1,) so (2,) is LRU
+        cache.put((3,), e3)  # evicts (2,) to stay under max_entries and max_total_tokens
+        self.assertIsNotNone(cache.get((1,)))
+        self.assertIsNone(cache.get((2,)))
+        self.assertIsNotNone(cache.get((3,)))
+        st = cache.stats()
+        self.assertLessEqual(st.get("tokens", st.get("cached_tokens", cache._total_tokens)), 500)
 
 
 class TestFP8(unittest.TestCase):

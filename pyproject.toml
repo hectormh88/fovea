@@ -1,6 +1,6 @@
 [project]
 name = "fovea"
-version = "0.1.0"
+version = "0.2.0"
 description = "Adaptive-depth looped typed-decision engine on Ouro-2.6B with calibrated native probabilities and zero output tokens, compatible with TypeSafe /v1/systemone and JevBench v1.5"
 readme = "README.md"
 license = { text = "Apache-2.0" }

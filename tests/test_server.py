@@ -49,6 +49,7 @@ class TestFoveaServer(unittest.TestCase):
         self.assertEqual(body["status"], "ok")
         self.assertTrue(body["adapter_loaded"])
         self.assertIn("fovea-adaptive", body["profiles"])
+        self.assertIn("prefix_cache", body)
 
         code, _ = _http_json(f"{self.base}/v1/systemone", {"state": "x", "questions": {}})
         self.assertEqual(code, 401)
@@ -153,9 +154,26 @@ class TestFoveaServer(unittest.TestCase):
         self.assertLess(d_fast["loops_used"], 4)
         self.assertEqual(d_fast["exit_reason"], "confidence_threshold")
 
+    def test_prefix_cache_hit_and_parity(self):
+        long_state = "Policy section: " + ("All enterprise refunds require manager approval within 14 business days. " * 25)
+        q1 = {"type": "noul", "instructions": "Does the policy require manager approval?"}
+        q2 = {"type": "choice", "instructions": "What is the topic?", "criteria": {"refunds": "Refund policy", "shipping": "Delivery"}}
+        self.engine.prefix_cache.clear()
+        o1 = self.engine.decide(long_state, q1, model="fovea-deep")
+        o2 = self.engine.decide(long_state, q2, model="fovea-deep")
+        self.assertFalse(o1.prefix_cache_hit)
+        self.assertTrue(o2.prefix_cache_hit)
+        self.engine.prefix_cache.clear()
+        o2_uncached = self.engine.decide(long_state, q2, model="fovea-deep")
+        max_diff = max(abs(o2.probabilities[k] - o2_uncached.probabilities[k]) for k in o2.probabilities)
+        self.assertLess(max_diff, 0.01)
+
     def test_fp8_inference_smoke(self):
         if not is_fp8_supported("cuda"):
             self.skipTest("CUDA SM 8.9+ required for native FP8")
+        import torch
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
         with Fovea(FoveaConfig(adapter_dir="weights/fovea-2.6b", calibration_path="calibration.json", fp8=True)) as eng:
             self.assertGreater(eng.model._fp8_layers, 0)
             out = eng.decide(
@@ -170,6 +188,8 @@ class TestFoveaServer(unittest.TestCase):
             self.assertEqual(out.label, "billing")
             self.assertAlmostEqual(sum(out.probabilities.values()), 1.0, places=6)
             self.assertEqual(out.output_tokens, 0)
+            peak_gb = torch.cuda.max_memory_allocated() / (1024 ** 3)
+            self.assertLess(peak_gb, 8.6)  # includes bf16 class server (~5.0 GB) + FP8 (~2.8 GB)
 
 
 if __name__ == "__main__":

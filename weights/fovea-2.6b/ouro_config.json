@@ -3,10 +3,5 @@
   "lora_r": 32,
   "lora_alpha": 64,
   "ut_steps": 4,
-  "best_step": 60,
-  "n_train": 6000,
-  "max_train_len": 2560,
-  "accum_examples": 64,
-  "lora_dropout": 0.05,
-  "rotate_options": true
+  "best_step": 70
 }

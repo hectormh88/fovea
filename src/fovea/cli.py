@@ -16,7 +16,8 @@ def _add_engine_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--profile", default="fovea-adaptive", choices=sorted(MODEL_PROFILES.keys()), help="Default operating profile")
     parser.add_argument("--max-loops", type=int, default=4, choices=[1, 2, 3, 4], help="Maximum internal reasoning loops (1..4)")
     parser.add_argument("--exit-threshold", type=float, default=0.95, help="Calibrated confidence threshold for dynamic early exit")
-    parser.add_argument("--fp8", action="store_true", help="Quantize merged linear layers to native FP8 on SM 8.9+ GPUs")
+    parser.add_argument("--fp8", action="store_true", help="Quantize merged linear layers to native FP8 on SM 8.9+ GPUs (~3 GB VRAM)")
+    parser.add_argument("--prefix-cache-max-tokens", type=int, default=4096, help="Max total cached prefix tokens across LRU entries (0 to disable)")
     parser.add_argument("--no-facts", action="store_true", help="Disable deterministic calendar/currency/verification facts")
     parser.add_argument("--device", default="cuda", help="Inference device (default: cuda)")
 
@@ -29,6 +30,7 @@ def _cfg_from_args(args: argparse.Namespace) -> FoveaConfig:
         max_loops=args.max_loops,
         exit_threshold=args.exit_threshold,
         fp8=args.fp8,
+        prefix_cache_max_tokens=args.prefix_cache_max_tokens,
         universal_facts=not args.no_facts,
         default_profile=args.profile,
     )

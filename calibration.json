@@ -1,12 +1,34 @@
 {
-  "default_profile": "fovea-adaptive",
+  "fitted_on": "realval_dev.jsonl.gz",
+  "n_dev": 1001,
   "temperatures": {
-    "ut1": 0.70,
-    "ut2": 0.75,
-    "ut3": 0.75,
-    "ut4": 0.75
+    "ut1": 0.85,
+    "ut2": 0.85,
+    "ut3": 0.8,
+    "ut4": 0.8
   },
-  "adaptive_exit_threshold": 0.95,
-  "fast_exit_threshold": 0.85,
-  "fitted_on": "held-out realistic validation split (n=1,001, zero benchmark overlap)"
+  "per_type_temperatures": {
+    "choice": {
+      "ut1": 0.85,
+      "ut2": 0.9,
+      "ut3": 0.8,
+      "ut4": 0.8
+    },
+    "noul": {
+      "ut1": 0.85,
+      "ut2": 0.8,
+      "ut3": 0.8,
+      "ut4": 0.8
+    },
+    "score": {
+      "ut1": 0.8,
+      "ut2": 0.85,
+      "ut3": 0.8,
+      "ut4": 0.8
+    }
+  },
+  "length_alpha": 0.0,
+  "length_pivot": 512,
+  "adaptive_exit_threshold": 0.9,
+  "fast_exit_threshold": 0.85
 }

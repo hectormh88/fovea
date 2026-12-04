@@ -56,6 +56,7 @@ def create_server(
                     "fp8": engine.model._fp8_layers > 0,
                     "max_loops": engine.cfg.max_loops,
                     "exit_threshold": engine.cfg.exit_threshold,
+                    "prefix_cache": engine.cache_stats(),
                     "profiles": sorted(MODEL_PROFILES.keys()),
                 })
                 return

@@ -24,6 +24,7 @@ class DecisionOutput:
     input_tokens: int
     output_tokens: int
     latency_ms: float
+    prefix_cache_hit: bool = False
 
     def to_systemone_answer(self) -> dict[str, Any]:
         """Format answer strictly matching TypeSafe /v1/systemone and JevBench v1.5 contracts."""
@@ -56,6 +57,7 @@ class DecisionOutput:
             "max_loops": self.max_loops,
             "exit_reason": self.exit_reason,
             "facts_used": self.facts_used,
+            "prefix_cache_hit": self.prefix_cache_hit,
             "usage": {"input_tokens": self.input_tokens, "output_tokens": self.output_tokens},
             "latency_ms": self.latency_ms,
         }

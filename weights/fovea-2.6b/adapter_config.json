@@ -36,13 +36,13 @@
   "rank_pattern": {},
   "revision": null,
   "target_modules": [
-    "k_proj",
-    "q_proj",
-    "up_proj",
-    "down_proj",
     "o_proj",
+    "k_proj",
+    "down_proj",
+    "q_proj",
     "gate_proj",
-    "v_proj"
+    "v_proj",
+    "up_proj"
   ],
   "target_parameters": null,
   "task_type": null,

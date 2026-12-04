@@ -168,6 +168,8 @@ def main() -> None:
     ap.add_argument("--lora-r", type=int, default=32)
     ap.add_argument("--lora-alpha", type=int, default=64)
     ap.add_argument("--lora-dropout", type=float, default=0.05)
+    ap.add_argument("--train-gate", action="store_true", help="Also fine-tune Ouro native early_exit_gate with BCE loss")
+    ap.add_argument("--gate-weight", type=float, default=0.15)
     ap.add_argument("--no-rotate-options", action="store_true")
     ap.add_argument("--lr", type=float, default=1.2e-4)
     ap.add_argument("--lr-head", type=float, default=4e-5)
@@ -199,15 +201,18 @@ def main() -> None:
     )
 
     if args.init_adapter:
-        model = FoveaModel.load_adapter(args.init_adapter, device="cuda", merge=False, trainable=True)
+        model = FoveaModel.load_adapter(args.init_adapter, device="cuda", merge=False, trainable=True, train_gate=args.train_gate)
     else:
         model = FoveaModel(
             OURO_MODEL_ID, use_lora=True, lora_r=args.lora_r, lora_alpha=args.lora_alpha,
-            lora_dropout=args.lora_dropout, device="cuda",
+            lora_dropout=args.lora_dropout, train_gate=args.train_gate, device="cuda",
         )
 
-    lora_params = [p for p in model.backbone.parameters() if p.requires_grad]
+    lora_params = [p for n, p in model.backbone.named_parameters() if p.requires_grad and "early_exit_gate" not in n]
+    gate_params = [p for n, p in model.backbone.named_parameters() if p.requires_grad and "early_exit_gate" in n]
     opt_groups = [{"params": lora_params, "lr": args.lr}, {"params": [model.opt_head], "lr": args.lr_head}]
+    if gate_params:
+        opt_groups.append({"params": gate_params, "lr": 5e-4})
     try:
         optimizer = torch.optim.AdamW(opt_groups, weight_decay=0.01, fused=True)
     except Exception:
@@ -246,6 +251,18 @@ def main() -> None:
                 bptt_steps=args.bptt_steps,
             )
             loss = sum(w * soft_ce_loss(out["logits_steps"][u], b["targets"], b["opt_mask"]) for u, w in enumerate(ut_weights) if w > 0.0)
+            if args.train_gate and args.ut_steps > 1 and gate_params:
+                gold_idx = b["targets"].argmax(dim=-1)
+                k_max = b["opt_mask"].shape[1]
+                gate_losses = []
+                for u in range(args.ut_steps - 1):
+                    lg_u = out["logits_steps"][u][:, :k_max].detach().masked_fill(~b["opt_mask"], -1e4)
+                    probs_u = F.softmax(lg_u, dim=-1)
+                    pred_u = probs_u.argmax(dim=-1)
+                    p_gold = probs_u.gather(1, gold_idx.unsqueeze(1)).squeeze(1)
+                    g_tgt = ((pred_u == gold_idx) & (p_gold >= 0.70)).float()
+                    gate_losses.append(F.binary_cross_entropy_with_logits(out["gate_steps"][u], g_tgt))
+                loss = loss + args.gate_weight * (sum(gate_losses) / len(gate_losses))
             if not torch.isfinite(loss):
                 raise RuntimeError(f"Non-finite loss at step={opt_step}: {loss}")
             (loss * (bsz / float(args.accum_examples))).backward()
