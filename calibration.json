@@ -1,5 +1,5 @@
 {
-  "fitted_on": "realval_dev.jsonl.gz",
+  "fitted_on": "internal_validation_split",
   "n_dev": 1001,
   "temperatures": {
     "ut1": 0.85,

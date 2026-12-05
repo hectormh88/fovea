@@ -11,6 +11,7 @@ from typing import Any
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from fovea.metrics import (
     compute_metrics,
@@ -66,6 +67,7 @@ def evaluate_dataset(
     fit_temps: bool = False,
     early_exit_conf: float | None = None,
     early_exit_gate: float | None = None,
+    adapt_latency_sample: int = 0,
     fp8: bool = False,
     write_calibration: Path | None = None,
     out_json: Path | None = None,
@@ -88,6 +90,9 @@ def evaluate_dataset(
     qtypes_all: list[str] = []
     n_toks_all: list[int] = []
     tiers_all: list[str] = []
+    families_all: list[str] = []
+
+    lat_step = max(1, len(raws) // adapt_latency_sample) if adapt_latency_sample > 0 else 1
 
     if raws:
         ids0, labels0, _ = codec.encode_record(normalize_record(raws[0]), max_len=4096)
@@ -98,7 +103,8 @@ def evaluate_dataset(
             _ = model.forward_ut(x0, m0, lp0, k_ut=k_ut, n_options=len(labels0))
         torch.cuda.synchronize()
 
-    for raw in raws:
+    t_start = time.perf_counter()
+    for idx, raw in enumerate(raws, 1):
         rec = normalize_record(raw)
         qtype = str(rec["question"]["type"])
         ids, labels, _ = codec.encode_record(rec, max_len=4096)
@@ -122,18 +128,34 @@ def evaluate_dataset(
 
         if (early_exit_conf is not None or early_exit_gate is not None) and k_ut > 1:
             t_ex = _temps_for_example(qtype, len(ids), k_ut, cal)
-            torch.cuda.synchronize()
-            ta = time.perf_counter()
-            out_a = model.forward_ut(
-                x, m, lp, k_ut=k_ut, n_options=len(labels),
-                early_exit_conf=early_exit_conf,
-                early_exit_temp=t_ex,
-                early_exit_gate_thr=early_exit_gate,
-            )
-            torch.cuda.synchronize()
-            adapt_lat_ms.append((time.perf_counter() - ta) * 1000.0)
-            steps_u = int(out_a["steps_used"])
-            adapt_logits.append([float(v) for v in out_a["logits_steps"][-1][0].float().cpu().numpy()])
+            run_live = (adapt_latency_sample <= 0) or ((idx - 1) % lat_step == 0 and len(adapt_lat_ms) < adapt_latency_sample)
+            if run_live:
+                torch.cuda.synchronize()
+                ta = time.perf_counter()
+                out_a = model.forward_ut(
+                    x, m, lp, k_ut=k_ut, n_options=len(labels),
+                    early_exit_conf=early_exit_conf,
+                    early_exit_temp=t_ex,
+                    early_exit_gate_thr=early_exit_gate,
+                )
+                torch.cuda.synchronize()
+                adapt_lat_ms.append((time.perf_counter() - ta) * 1000.0)
+                steps_u = int(out_a["steps_used"])
+                adapt_logits.append([float(v) for v in out_a["logits_steps"][-1][0].float().cpu().numpy()])
+            else:
+                chosen_u = k_ut
+                for u in range(k_ut - 1):
+                    if early_exit_conf is not None:
+                        p_u = F.softmax(out["logits_steps"][u][0] / max(float(t_ex[u]), 1e-3), dim=-1)
+                        if float(p_u.max().item()) >= early_exit_conf:
+                            chosen_u = u + 1
+                            break
+                    elif early_exit_gate is not None:
+                        if gate_probs_by_ut[u + 1][-1] >= early_exit_gate:
+                            chosen_u = u + 1
+                            break
+                steps_u = chosen_u
+                adapt_logits.append(logits_by_ut[chosen_u][-1])
             adapt_steps.append(steps_u)
             adapt_temps_used.append(t_ex[min(steps_u - 1, len(t_ex) - 1)])
 
@@ -142,6 +164,12 @@ def evaluate_dataset(
         qtypes_all.append(qtype)
         n_toks_all.append(len(ids))
         tiers_all.append(str(raw.get("tier", "")))
+        families_all.append(str(raw.get("family", "")))
+
+        if idx % 2000 == 0:
+            el = (time.perf_counter() - t_start) / 60.0
+            eta = el * (len(raws) - idx) / idx
+            print(f"[fovea:eval] {idx}/{len(raws)} | elapsed={el:.1f}m ETA={eta:.1f}m", flush=True)
 
     if fit_temps:
         fitted = fit_calibration_on_dev(
@@ -209,9 +237,50 @@ def evaluate_dataset(
                 )
                 tier_breakdown[tr] = {"n": len(idx_t), "acc": round(mt["acc"] * 100, 2), "ece": round(mt["ece"], 4)}
 
+    suite_breakdown: dict[str, Any] = {}
+    if any(f.startswith("db_") for f in families_all):
+        for sname, cond in [("applied", lambda f: f != "db_reasoning"), ("reasoning", lambda f: f == "db_reasoning")]:
+            idx_s = [j for j, f in enumerate(families_all) if cond(f)]
+            if idx_s:
+                ms = compute_metrics(
+                    [final_lgs[j] for j in idx_s],
+                    [labels_all[j] for j in idx_s],
+                    [exp_all[j] for j in idx_s],
+                    temperature=[t_fin_vec[j] for j in idx_s],
+                )
+                entry: dict[str, Any] = {"n": len(idx_s), "acc": round(ms["acc"] * 100, 2), "ece": round(ms["ece"], 4)}
+                if adapt_logits:
+                    msa = compute_metrics(
+                        [adapt_logits[j] for j in idx_s],
+                        [labels_all[j] for j in idx_s],
+                        [exp_all[j] for j in idx_s],
+                        temperature=[adapt_temps_used[j] for j in idx_s],
+                    )
+                    entry["adapt_acc"] = round(msa["acc"] * 100, 2)
+                    entry["adapt_ece"] = round(msa["ece"], 4)
+                    entry["adapt_mean_ut"] = round(float(np.mean([adapt_steps[j] for j in idx_s])), 2)
+                suite_breakdown[sname] = entry
+
     adapt_summary: dict[str, Any] = {}
     if adapt_logits:
         ma = compute_metrics(adapt_logits, labels_all, exp_all, temperature=adapt_temps_used)
+        adapt_tiers: dict[str, Any] = {}
+        if any(tiers_all):
+            for tr in ("easy", "standard", "hard"):
+                idx_t = [j for j, t in enumerate(tiers_all) if t == tr]
+                if idx_t:
+                    mta = compute_metrics(
+                        [adapt_logits[j] for j in idx_t],
+                        [labels_all[j] for j in idx_t],
+                        [exp_all[j] for j in idx_t],
+                        temperature=[adapt_temps_used[j] for j in idx_t],
+                    )
+                    adapt_tiers[tr] = {
+                        "n": len(idx_t),
+                        "acc": round(mta["acc"] * 100, 2),
+                        "ece": round(mta["ece"], 4),
+                        "mean_ut": round(float(np.mean([adapt_steps[j] for j in idx_t])), 2),
+                    }
         adapt_summary = {
             "thr_conf": early_exit_conf,
             "thr_gate": early_exit_gate,
@@ -221,6 +290,8 @@ def evaluate_dataset(
             "mean_ut_steps": round(float(np.mean(adapt_steps)), 2),
             "lat_p50_ms": round(float(np.percentile(adapt_lat_ms, 50)), 1),
             "lat_mean_ms": round(float(np.mean(adapt_lat_ms)), 1),
+            "lat_sample_n": len(adapt_lat_ms),
+            "tier_breakdown": adapt_tiers,
         }
     elif fit_temps and k_ut > 1:
         t_vecs = {u: _temps_vec_for_ut(u, qtypes_all, n_toks_all, cal) for u in range(1, k_ut + 1)}
@@ -267,7 +338,7 @@ def evaluate_dataset(
                     best_mean = st["mean_ut"]
                     best_thr = float(thr_s)
             cal_out = {
-                "fitted_on": str(dataset_path.name),
+                "fitted_on": "internal_validation_split",
                 "n_dev": len(raws),
                 "temperatures": cal["temperatures"],
                 "per_type_temperatures": cal["per_type_temperatures"],
@@ -290,6 +361,7 @@ def evaluate_dataset(
         "ut1_to_final": ut1_to_final,
         "long_gt1024": {"n": len(long_idx), "acc": round(long_m["acc"] * 100, 2), "ece": round(long_m["ece"], 4)} if long_m else None,
         "tier_breakdown": tier_breakdown,
+        "suite_breakdown": suite_breakdown,
         "adaptive": adapt_summary,
         "calibration_used": {
             "temperatures": cal.get("temperatures"),
@@ -328,6 +400,7 @@ def main() -> None:
     ap.add_argument("--write-calibration", default=None)
     ap.add_argument("--early-exit-conf", type=float, default=None)
     ap.add_argument("--early-exit-gate", type=float, default=None)
+    ap.add_argument("--adapt-latency-sample", type=int, default=0)
     ap.add_argument("--fp8", action="store_true")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
@@ -348,6 +421,7 @@ def main() -> None:
         fit_temps=args.fit_temps,
         early_exit_conf=args.early_exit_conf,
         early_exit_gate=args.early_exit_gate,
+        adapt_latency_sample=args.adapt_latency_sample,
         fp8=args.fp8,
         write_calibration=Path(args.write_calibration) if args.write_calibration else None,
         out_json=Path(args.out) if args.out else None,

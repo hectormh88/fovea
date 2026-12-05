@@ -2,9 +2,9 @@
 
 **An adaptive-depth looped typed-decision engine that focuses latent compute on hard decisions — zero output tokens, single 2.6B model.**
 
-**Fovea v0.2** classifies and scores structured decisions (`choice`, `noul` boolean, and `score` ordinal) with native calibrated probability distributions (`sum == 1.0`) and **zero generated tokens**. Built on the native Universal Transformer architecture of **`ByteDance/Ouro-2.6B`** (48 shared layers iterated 1 to 4 times = up to **192 effective layers**), Fovea adapts its internal reasoning depth per request: routine inputs settle in 1–2 loops, while ambiguous or policy-heavy decisions focus deeper up to 4 loops before committing.
+**Fovea v0.2** classifies and scores structured decisions (`choice`, `noul` boolean, and `score` ordinal) with native calibrated probability distributions (`sum == 1.0`) and **zero generated tokens**. Built on the native Universal Transformer architecture of **`ByteDance/Ouro-2.6B`** (48 shared layers iterated 1 to 4 times = up to **192 effective layers**), Fovea adapts its internal reasoning depth per request: easy inputs settle in `~1.3` loops, while harder policy or multi-rule decisions focus deeper up to 4 loops before committing.
 
-It implements the **TypeSafe `/v1/systemone`** wire protocol out of the box, fits in **`~2.8 GB` peak VRAM** with CPU-merged native **FP8** quantization (`~5.0 GB` in bf16), and accelerates multi-question `/v1/systemone` requests by **`2.9×–3.2×`** via lazy per-loop GPU **Prefix Caching**.
+It implements the **TypeSafe `/v1/systemone`** wire protocol out of the box, fits in **`~2.85–2.91 GB` peak VRAM** with CPU-merged native **FP8** quantization (`~5.0 GB` in bf16), and accelerates multi-question `/v1/systemone` requests by **`2.24×–2.62×`** via lazy per-loop GPU **Prefix Caching**.
 
 ---
 
@@ -27,44 +27,54 @@ Clients select the compute-depth profile via the `"model"` field in `POST /v1/sy
 
 | Profile | Max Loops | Early-Exit Policy | Best For |
 |---|---:|---|---|
-| **`fovea-adaptive`** *(default)* | `4` | Calibrated confidence `>= 0.90` | Balanced production serving — cuts loops to ~2.56–2.96 with minimal accuracy drop |
+| **`fovea-adaptive`** *(default)* | `4` | Calibrated confidence `>= 0.90` | Balanced production serving — cuts loops to `~2.56–2.98` with `0.02–0.10 pp` drop on DecisionBench |
 | **`fovea-deep`** | `4` | Disabled (always 4 loops / 192 effective layers) | Peak accuracy and calibration on hard multi-rule decisions |
-| **`fovea-fast`** | `4` | Calibrated confidence `>= 0.85` | Lower latency (~2.6–2.7 loops average) |
+| **`fovea-fast`** | `4` | Calibrated confidence `>= 0.85` | Lower latency for high-throughput routing |
 | **`fovea-ut1` / `ut2` / `ut3`** | `1` / `2` / `3` | Disabled (fixed depth) | Deterministic latency budgets |
 
 ---
 
-## Benchmark Summary (v0.2)
+## Public Benchmarks (v0.2)
 
-Evaluated on **JevBench v1 public (`n = 231`, one-shot)**, **DecisionBench (`n = 5,000`, zero-shot)**, and a held-out realistic validation test split (**`RealVal-test`, `n = 1,532`**, zero overlap with training or benchmarks) on an RTX 4070 Ti SUPER:
+### Benchmark Scope
 
-| Profile / Precision | Output Tokens | JevBench Overall | JevBench Easy / Std / Hard | JevBench ECE | RealVal-test (Overall / `>1k` tok) | DecisionBench (`5k`) | Live `p50` (`RV` / `JB`) | Peak VRAM |
-|---|---:|---:|---|---:|---|---:|---:|---:|
-| **`fovea-deep`** (`bf16`, 4 loops) | `0` | **87.88%** | `100.0%` / **97.22%** / `76.58%` | **0.0331** | **84.07%** / **91.00%** (`ECE 0.0150`) | **71.18%** | `149.2` / `85.8 ms` | `4.94–5.07 GB` |
-| **`fovea-adaptive`** (`bf16`, `thr=0.90`) | `0` | **86.58%** | `2.56` mean loops | **0.0318** | **83.36%** (`ECE 0.0123`, `2.94` loops) | **70.80%** (`2.93` loops) | `89.3` / `71.2 ms` | `4.94–5.07 GB` |
-| **`fovea-deep` FP8** (`--fp8`, 4 loops) | `0` | **87.88%** | `100.0%` / **97.22%** / `76.58%` | `0.0568` | **84.20%** / `89.10%` (`ECE 0.0215`) | **70.78%** | `104.0` / `77.6 ms` | **`2.79–2.91 GB`** |
-| **`fovea-adaptive` FP8** (`--fp8`, `thr=0.90`) | `0` | **86.15%** | `2.56` mean loops | `0.0638` | **83.62%** (`ECE 0.0268`, `2.96` loops) | **70.56%** (`2.97` loops) | **77.6** / **58.0 ms** | **`2.79–2.91 GB`** |
+All reported numbers are measured **exclusively on public benchmarks** on a local RTX 4070 Ti SUPER (no internal or private validation sets are reported as benchmarks):
 
-### Multi-Question Prefix Caching (`5` Questions on `8.3k`-Char State)
+| Benchmark | Coverage | Split / Size | Protocol | Source |
+|---|---|---|---|---|
+| **DecisionBench** | **Full public corpus** | `23,900 / 23,900` rows (`22,700` Applied + `1,200` Reasoning, 43 tasks, 27 families, 28 domains) | Zero-shot (`0` overlap verified) | [HF Dataset](https://huggingface.co/datasets/Hanno-Labs/decision-bench) · [GitHub](https://github.com/Hanno-Labs/decision-bench) |
+| **JevBench v1 (`en/`)** | **Public English split only** | `231` cases (`48` Easy, `72` Original/Standard, `111` Hard) | One-shot (`0` overlap verified); **private/hidden JevBench v1.5 leaderboard split is not included** and remains for external evaluation by benchmark maintainers | Public `en/` split |
 
-Lazy per-loop GPU KV caching (`LoopedPrefixCache`, LRU bounded by `--prefix-cache-max-tokens 4096`) reuses the shared state prefix across questions on the same document:
+### Main Results (`bf16` & `FP8`)
+
+| Profile / Precision | Output Tokens | DecisionBench Full (`23,900`) | DB Applied (`22,700`) / Reasoning (`1,200`) | DB ECE | JevBench Public `en/` (`231`) | JevBench Easy / Std / Hard | JevBench ECE | Live `p50` (`DB` / `JB`) | Peak VRAM |
+|---|---:|---:|---|---:|---:|---|---:|---:|---:|
+| **`fovea-deep`** (`bf16`, 4 loops) | `0` | **73.61%** | **74.22%** / **62.17%** | `0.0826` | **87.88%** | `100.0%` / **97.22%** / **76.58%** | **0.0331** | `150.2` / `85.8 ms` | `5.00–5.07 GB` |
+| **`fovea-adaptive`** (`bf16`, `thr=0.90`) | `0` | **73.51%** (`2.96` loops) | `74.17%` / `61.17%` | `0.0817` | **86.58%** (`2.56` loops) | `100.0%` (`1.31`L) / `97.22%` (`2.82`L) / `73.87%` (`2.93`L) | **0.0318** | `114.8` / `70.9 ms` | `5.00–5.07 GB` |
+| **`fovea-deep` FP8** (`--fp8`, 4 loops) | `0` | **73.36%** | `73.98%` / `61.75%` | `0.0822` | **87.88%** | `100.0%` / **97.22%** / **76.58%** | `0.0568` | `105.5` / `77.5 ms` | **`2.85–2.91 GB`** |
+| **`fovea-adaptive` FP8** (`--fp8`, `thr=0.90`) | `0` | **73.34%** (`2.98` loops) | `73.98%` / `61.25%` | **0.0799** | **86.15%** (`2.56` loops) | `100.0%` (`1.38`L) / `97.22%` (`2.81`L) / `72.97%` (`2.92`L) | `0.0638` | **85.2** / **58.0 ms** | **`2.85–2.91 GB`** |
+
+*Adaptive latency `p50` on DecisionBench is measured live on a 1,000-example evenly-spaced GPU sample; accuracy, ECE, and mean loops are exact across all 23,900 rows.*
+
+### Multi-Question Prefix Caching (`5` Questions on Public DecisionBench Document)
+
+Lazy per-loop GPU KV caching (`LoopedPrefixCache`, LRU bounded by `--prefix-cache-max-tokens 4096`) reuses the shared state prefix across questions on the same document (measured on public DecisionBench doc `document-workflow-corporate_lobbying-000075`, `7,250` chars):
 
 | Precision | Uncached (`5` Qs) | Cached (`5` Qs, `4` hits) | Speedup |
 |---|---:|---:|---:|
-| **`bf16`** (`fovea-deep`) | `5,202.0 ms` | **`1,615.5 ms`** | **`3.22×`** |
-| **`FP8`** (`fovea-deep`) | `3,733.8 ms` | **`1,269.5 ms`** | **`2.94×`** |
+| **`bf16`** (`fovea-deep`) | `2,325.6 ms` | **`886.2 ms`** | **`2.62×`** |
+| **`FP8`** (`fovea-deep`) | `1,608.3 ms` | **`718.1 ms`** | **`2.24×`** |
 
 ### Latent Loop Scaling (`ut=1 → ut=4`, `bf16`)
 
-Every additional internal loop strictly improves accuracy and calibration with zero generated tokens:
+Every additional internal loop strictly improves accuracy with zero generated tokens:
 
-| Benchmark | `ut=1` (48 layers) | `ut=2` (96 layers) | `ut=3` (144 layers) | **`ut=4` (192 layers)** | Fixed / Broke (`ut1 → ut4`) |
+| Public Benchmark | `ut=1` (48 layers) | `ut=2` (96 layers) | `ut=3` (144 layers) | **`ut=4` (192 layers)** | Fixed / Broke (`ut1 → ut4`) |
 |---|---:|---:|---:|---:|---:|
-| **JevBench (`n = 231`)** | `58.44%` | `82.68%` | `84.85%` | **87.88%** | `73 / 4` (**+69 net**) |
-| **RealVal-test (`n = 1,532`)** | `61.42%` | `78.66%` | `83.68%` | **84.07%** | `428 / 82` (**+346 net**) |
-| **DecisionBench (`n = 5,000`)** | `52.54%` | `66.34%` | `69.90%` | **71.18%** | `1,202 / 250` (**+952 net**) |
+| **DecisionBench Full (`n = 23,900`)** | `55.10%` | `69.71%` | `72.52%` | **73.61%** | `5,673 / 1,081` (**+4,592 net**) |
+| **JevBench Public `en/` (`n = 231`)** | `58.44%` | `82.68%` | `84.85%` | **87.88%** | `73 / 4` (**+69 net**) |
 
-See [`MODEL_CARD.md`](MODEL_CARD.md) for complete training provenance, anti-contamination screening, per-type/length calibration, and limitations.
+See [`MODEL_CARD.md`](MODEL_CARD.md) for complete training provenance, anti-contamination screening, calibration methodology, and limitations.
 
 ---
 
@@ -86,7 +96,7 @@ Place the trained adapter under `weights/fovea-2.6b/` (see [`weights/README.md`]
 # Adaptive-depth serving (bf16, ~5.0 GB VRAM, 0 output tokens)
 uv run fovea serve --host 0.0.0.0 --port 8088
 
-# Native FP8 linear quantization on SM 8.9+ GPUs (~2.8 GB peak VRAM, ~1.3x faster)
+# Native FP8 linear quantization on SM 8.9+ GPUs (~2.85-2.91 GB peak VRAM, ~1.3x faster)
 uv run fovea serve --host 0.0.0.0 --port 8088 --fp8
 
 # Customize default profile, early-exit threshold, or prefix-cache budget

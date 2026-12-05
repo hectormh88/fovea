@@ -1,6 +1,6 @@
 # Model Card — Fovea v0.2
 
-This model card documents the architecture, training data provenance, anti-contamination methodology, deterministic helpers, per-type and length-aware calibration, and complete bf16 + FP8 benchmark results of **Fovea v0.2** for transparent evaluation under **JevBench v1.5** and **DecisionBench**.
+This model card documents the architecture, training data provenance, anti-contamination methodology, deterministic helpers, calibration methodology, and complete public `bf16` + `FP8` benchmark results of **Fovea v0.2**.
 
 ## 1. System Overview
 
@@ -12,9 +12,9 @@ This model card documents the architecture, training data provenance, anti-conta
 | **Recurrent Depth** | 1 to 4 native Universal Transformer loops (`48` to `192` effective layers) |
 | **Adaptation** | LoRA (`r=32, alpha=64` across `q/k/v/o/gate/up/down_proj`, merged at load) + compact 32-symbol (`A..Z`, `1..6`) readout head + fine-tuned native `early_exit_gate` |
 | **Early Exit** | True dynamic `break` at loops 1–3 when calibrated max probability `>= exit_threshold` (or via Ouro's native `early_exit_gate`) |
-| **Prefix Caching** | Lazy per-loop GPU KV cache (`LoopedPrefixCache`, LRU bounded by `max_entries=4`, `max_total_tokens=4096`), delivering `2.94×–3.22×` speedup on 5-question multi-query requests |
+| **Prefix Caching** | Lazy per-loop GPU KV cache (`LoopedPrefixCache`, LRU bounded by `max_entries=4`, `max_total_tokens=4096`), delivering `2.24×–2.62×` speedup on 5-question multi-query requests over a `7.25k`-char public document |
 | **Output Tokens** | `0` on every request |
-| **Memory Footprint** | **`2.79–2.91 GB`** peak VRAM in native FP8 (CPU-merged layer-by-layer loader) or `4.94–5.07 GB` in bf16 |
+| **Memory Footprint** | **`2.85–2.91 GB`** peak VRAM in native FP8 (CPU-merged layer-by-layer loader) or `5.00–5.07 GB` in bf16 |
 
 ## 2. Operating Profiles
 
@@ -33,55 +33,66 @@ Fovea makes **zero external API calls** and **zero network requests** at inferen
 
 ## 4. Training Data Provenance & Anti-Contamination
 
-No proprietary Jev/TypeSafe outputs, no JevBench items, and no private evaluation splits were used during training or calibration. All training data comes from publicly available, commercially permissive corpora (Apache-2.0 / MIT / CC-BY-4.0 / BSD):
+No proprietary Jev/TypeSafe outputs, no JevBench items, no DecisionBench items, and no private evaluation splits were used during training or calibration. All training data comes from publicly available, commercially permissive corpora (Apache-2.0 / MIT / CC-BY-4.0 / BSD):
 
 - **Stage 1 (`32,000` unique records):** Balanced multi-family typed-decision mix (`choice`, `noul`, `score`) with state-first prompt formatting, option-order rotation, and soft-label distillation. Initialized with full 4-step BPTT (`8,000` records, `[0.10, 0.15, 0.15, 0.60]`) followed by `24,000` unseen records (`bptt_steps=2`, `[0, 0, 0.25, 0.75]`, `max_train_len=1536`).
 - **Stage 2 (`6,000` unique long-context records):** Low-LR (`2.5e-5`) polish up to `max_train_len=2560` (`bptt_steps=2`, `[0, 0, 0.20, 0.80]`).
 - **Stage 3 (`18,000` brand-new unseen diverse + long-context records):** Expanded diversity and `max_train_len=3584` (`8,330` long documents `>3.5k` chars, `bptt_steps=2`, `[0, 0, 0.25, 0.75]`, `lr=4e-5`).
 - **Stage 3 Early-Exit Polish (`3,600` balanced records):** Full 4-step BPTT (`[0.15, 0.20, 0.20, 0.45]`) + BCE supervision on Ouro's native `early_exit_gate` (`gate_weight=0.15`, `lr=1.5e-5`) to sharpen loops 1–3 and reduce adaptive mean loops.
-- **Anti-Contamination Screening:** Exact ID deduplication, normalized-text hashing, and **8-gram overlap filtering** were enforced against the entire JevBench public split, DecisionBench, and the held-out validation split (`0` overlaps verified).
+- **Anti-Contamination Screening:** Exact ID deduplication, normalized-text hashing, and **8-gram overlap filtering** were enforced against the entire **DecisionBench (`23,900` rows)** corpus and the **JevBench public `en/` (`231` cases)** split (`0` overlaps verified).
 
 ## 5. Calibration Methodology
 
 Option probabilities are computed natively from the compact 32-symbol readout head via per-type (`choice` / `noul` / `score`), per-loop (`ut1..ut4`), and length-aware temperature-scaled softmax with lexicographic tie-breaking and exact-sum rounding (`sum(probs) == 1.0 ± 1e-6`, `probs_source = "native"`).
 
-All calibration parameters and the adaptive early-exit threshold were fitted strictly on the held-out realistic validation split (`RealVal-dev`, `n = 1,001`, zero benchmark overlap) and stored in `calibration.json`:
+All calibration parameters and the adaptive early-exit threshold were fitted strictly on a separate **internal held-out validation split (`n = 1,001`)** that has zero overlap with any public benchmark (and is intentionally excluded from the public benchmark tables below), then frozen in `calibration.json`:
 - Global temperatures: `ut1: 0.85`, `ut2: 0.85`, `ut3: 0.80`, `ut4: 0.80` (`length_alpha: 0.0`, `length_pivot: 512`).
 - Per-type temperatures: `choice` (`0.85 / 0.90 / 0.80 / 0.80`), `noul` (`0.85 / 0.80 / 0.80 / 0.80`), `score` (`0.80 / 0.85 / 0.80 / 0.80`).
-- Default adaptive exit threshold: `0.90` (`RealVal-dev = 84.72%` vs `84.72%` fixed `ut4` — `0.00 pp` drop — at `2.91` mean loops, `ECE = 0.0279`).
+- Default adaptive exit threshold: `0.90` (`fast_exit_threshold: 0.85`).
 
-## 6. Benchmark Results (RTX 4070 Ti SUPER)
+## 6. Public Benchmark Results (RTX 4070 Ti SUPER)
 
-### JevBench v1 Public Split (`n = 231`, one-shot)
+### Benchmark Scope
 
-| Configuration | Output Tokens | Overall | Easy (`48`) | Standard (`72`) | Hard (`111`) | Overall ECE | Live `p50` | Peak VRAM |
+| Benchmark | Coverage | Split / Size | Notes |
+|---|---|---|---|
+| **DecisionBench** ([HF](https://huggingface.co/datasets/Hanno-Labs/decision-bench) · [GitHub](https://github.com/Hanno-Labs/decision-bench)) | **Full public corpus** | `23,900 / 23,900` rows (`22,700` Applied Suite + `1,200` Reasoning Track) | Zero-shot across all 43 tasks, 27 families, 28 domains |
+| **JevBench v1 (`en/`)** | **Public English split only** | `231` cases (`48` Easy, `72` Original/Standard, `111` Hard) | One-shot; **does not include the private/hidden JevBench v1.5 leaderboard split** (reserved for external evaluation by benchmark maintainers) |
+
+### DecisionBench — Full Public Corpus (`n = 23,900`, zero-shot)
+
+| Configuration | Output Tokens | Overall (`23,900`) | Applied Suite (`22,700`) | Reasoning Track (`1,200`) | Overall ECE | Mean Loops | Live `p50` | Peak VRAM |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **`fovea-deep` (`bf16`, 4 loops)** | `0` | **87.88%** | **100.0%** | **97.22%** | `76.58%` | **0.0331** | `85.8 ms` | `5.00 GB` |
-| **`fovea-adaptive` (`bf16`, `thr=0.90`)** | `0` | **86.58%** | `2.56` mean loops | `2.56` mean loops | `2.56` mean loops | **0.0318** | `71.2 ms` | `5.00 GB` |
-| **`fovea-deep` (`FP8`, 4 loops)** | `0` | **87.88%** | **100.0%** | **97.22%** | `76.58%` | `0.0568` | `77.6 ms` | **`2.85 GB`** |
-| **`fovea-adaptive` (`FP8`, `thr=0.90`)** | `0` | **86.15%** | `2.56` mean loops | `2.56` mean loops | `2.56` mean loops | `0.0638` | **58.0 ms** | **`2.85 GB`** |
+| **`fovea-deep` (`bf16`, 4 loops)** | `0` | **73.61%** | **74.22%** | **62.17%** | `0.0826` | `4.00` | `150.2 ms` | `5.07 GB` |
+| **`fovea-adaptive` (`bf16`, `thr=0.90`)** | `0` | **73.51%** | `74.17%` | `61.17%` | `0.0817` | `2.96` | `114.8 ms` | `5.07 GB` |
+| **`fovea-deep` (`FP8`, 4 loops)** | `0` | **73.36%** | `73.98%` | `61.75%` | `0.0822` | `4.00` | `105.5 ms` | **`2.91 GB`** |
+| **`fovea-adaptive` (`FP8`, `thr=0.90`)** | `0` | **73.34%** | `73.98%` | `61.25%` | **0.0799** | `2.98` | **85.2 ms** | **`2.91 GB`** |
 
-### External Generalization & Realistic Traffic
+*Latent loop scaling on DecisionBench (`bf16`): `ut1 = 55.10%` → `ut2 = 69.71%` → `ut3 = 72.52%` → **`ut4 = 73.61%`** (`5,673` fixed / `1,081` broke, **+4,592 net**). Live adaptive `p50` measured on a 1,000-example evenly-spaced GPU sample; accuracy, ECE, and mean loops are exact across all 23,900 rows.*
 
-- **Held-out Realistic Test (`RealVal-test`, `n = 1,532`):**
-  - `fovea-deep` (`bf16`): **84.07%** (`ECE = 0.0150`, `>1k` tok `n=211`: **91.00%**, `p50 = 149.2 ms`, `4.94 GB` VRAM).
-  - `fovea-adaptive` (`bf16`, `thr=0.90`): **83.36%** (`ECE = 0.0123`, `2.94` mean loops, `p50 = 89.3 ms`).
-  - `fovea-deep` (`FP8`): **84.20%** (`ECE = 0.0215`, `>1k` tok: `89.10%`, `p50 = 104.0 ms`, **`2.79 GB`** VRAM).
-  - `fovea-adaptive` (`FP8`, `thr=0.90`): **83.62%** (`ECE = 0.0268`, `2.96` mean loops, `p50 = 77.6 ms`).
-- **DecisionBench (`n = 5,000`, zero-shot):**
-  - `fovea-deep` (`bf16`): **71.18%** (`ut1 → ut4` Fixed `1,202` / Broke `250`, net **+952**, `p50 = 152.2 ms`, `5.07 GB` VRAM).
-  - `fovea-adaptive` (`bf16`, `thr=0.90`): **70.80%** (`2.93` mean loops, `p50 = 128.7 ms`).
-  - `fovea-deep` (`FP8`): **70.78%** (`p50 = 107.4 ms`, **`2.91 GB`** VRAM).
-  - `fovea-adaptive` (`FP8`, `thr=0.90`): **70.56%** (`2.97` mean loops, `p50 = 93.3 ms`).
-- **Multi-Question Prefix Caching (`5` questions on `8,277`-char state):**
-  - `bf16`: `5,202.0 ms → 1,615.5 ms` (**`3.22×` speedup**, `4/5` cache hits).
-  - `FP8`: `3,733.8 ms → 1,269.5 ms` (**`2.94×` speedup**, `4/5` cache hits).
+### JevBench v1 — Public English Split (`n = 231`, one-shot)
+
+| Configuration | Output Tokens | Overall (`231`) | Easy (`48`) | Standard (`72`) | Hard (`111`) | Overall ECE | Mean Loops | Live `p50` | Peak VRAM |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`fovea-deep` (`bf16`, 4 loops)** | `0` | **87.88%** | **100.0%** | **97.22%** | **76.58%** | **0.0331** | `4.00` | `85.8 ms` | `5.00 GB` |
+| **`fovea-adaptive` (`bf16`, `thr=0.90`)** | `0` | **86.58%** | **100.0%** (`1.31`L) | **97.22%** (`2.82`L) | `73.87%` (`2.93`L) | **0.0318** | `2.56` | `70.9 ms` | `5.00 GB` |
+| **`fovea-deep` (`FP8`, 4 loops)** | `0` | **87.88%** | **100.0%** | **97.22%** | **76.58%** | `0.0568` | `4.00` | `77.5 ms` | **`2.85 GB`** |
+| **`fovea-adaptive` (`FP8`, `thr=0.90`)** | `0` | **86.15%** | **100.0%** (`1.38`L) | **97.22%** (`2.81`L) | `72.97%` (`2.92`L) | `0.0638` | `2.56` | **58.0 ms** | **`2.85 GB`** |
+
+*Latent loop scaling on JevBench (`bf16`): `ut1 = 58.44%` → `ut2 = 82.68%` → `ut3 = 84.85%` → **`ut4 = 87.88%`** (`73` fixed / `4` broke, **+69 net**).*
+
+### Multi-Question Prefix Caching (Public DecisionBench Document)
+
+Measured on public DecisionBench document `document-workflow-corporate_lobbying-000075` (`7,250` chars, `5` distinct typed questions):
+- **`bf16` (`fovea-deep`):** `2,325.6 ms → 886.2 ms` (**`2.62×` speedup**, `4/5` cache hits).
+- **`FP8` (`fovea-deep`):** `1,608.3 ms → 718.1 ms` (**`2.24×` speedup**, `4/5` cache hits).
 
 ## 7. Known Limitations
 
 - Context window is truncated to 4,096 tokens (75% head + 25% tail preservation). Very long documents beyond 4k tokens should be chunked upstream.
-- Because `fovea-deep` executes 192 effective Transformer layers, fixed-depth latency (`~86–152 ms` p50 in bf16) is higher than shallow single-pass models; enabling `--fp8`, `fovea-adaptive`, and Prefix Caching reduces latency substantially (`~58–78 ms` p50 single-question, `~3×` faster on multi-question requests).
+- Because `fovea-deep` executes 192 effective Transformer layers, fixed-depth latency (`~86–150 ms` p50 in bf16) is higher than shallow single-pass models; enabling `--fp8`, `fovea-adaptive`, and Prefix Caching reduces latency substantially (`~58–85 ms` p50 single-question, `~2.2×–2.6×` faster on multi-question requests).
 - Deterministic facts cover standard Gregorian dates and common currencies (`$`, `€`, `£`, `¥`, `USD`, `EUR`, `GBP`, `CAD`, `AUD`, `CHF`); domain-specific holiday calendars are not hardcoded.
+- Public JevBench evaluation covers the `231`-case public English split only; private/hidden JevBench v1.5 splits are not accessible locally and require external evaluation by the benchmark maintainers.
 
 ## 8. License & Attribution
 
