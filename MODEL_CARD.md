@@ -14,6 +14,7 @@ This model card documents the architecture, training data provenance, anti-conta
 | **Early Exit** | True dynamic `break` at loops 1–3 when calibrated max probability `>= exit_threshold` (or via Ouro's native `early_exit_gate`) |
 | **Prefix Caching** | Lazy per-loop GPU KV cache (`LoopedPrefixCache`, LRU bounded by `max_entries=4`, `max_total_tokens=4096`), delivering `2.24×–2.62×` speedup on 5-question multi-query requests over a `7.25k`-char public document |
 | **Output Tokens** | `0` on every request |
+| **Logical Parameters** | `2.6B` (applies to both `bf16` and `FP8` variants) |
 | **Memory Footprint** | **`2.85–2.91 GB`** peak VRAM in native FP8 (CPU-merged layer-by-layer loader) or `5.00–5.07 GB` in bf16 |
 
 ## 2. Operating Profiles
@@ -39,7 +40,20 @@ No proprietary Jev/TypeSafe outputs, no JevBench items, no DecisionBench items, 
 - **Stage 2 (`6,000` unique long-context records):** Low-LR (`2.5e-5`) polish up to `max_train_len=2560` (`bptt_steps=2`, `[0, 0, 0.20, 0.80]`).
 - **Stage 3 (`18,000` brand-new unseen diverse + long-context records):** Expanded diversity and `max_train_len=3584` (`8,330` long documents `>3.5k` chars, `bptt_steps=2`, `[0, 0, 0.25, 0.75]`, `lr=4e-5`).
 - **Stage 3 Early-Exit Polish (`3,600` balanced records):** Full 4-step BPTT (`[0.15, 0.20, 0.20, 0.45]`) + BCE supervision on Ouro's native `early_exit_gate` (`gate_weight=0.15`, `lr=1.5e-5`) to sharpen loops 1–3 and reduce adaptive mean loops.
-- **Anti-Contamination Screening:** Exact ID deduplication, normalized-text hashing, and **8-gram overlap filtering** were enforced against the entire **DecisionBench (`23,900` rows)** corpus and the **JevBench public `en/` (`231` cases)** split (`0` overlaps verified).
+- **Public Source Corpora:**
+  - `totum-labs/plumb-decisions` (Apache-2.0)
+  - `procedural-typed-decisions` (Apache-2.0)
+  - `tasksource-jev-typed-decisions` (commercial-licensed human NLP tasks formatted to typed-decision JSON; ~3% of Stage 1 only, 0% in Stages 2–3 & Polish; zero proprietary Jev model outputs)
+  - `mghafiri/decision-model-scenarios-v2` (MIT)
+  - `amyrmahdy/decima-system-one-tasks` (CC-BY-4.0)
+  - `caiovicentino1/eikos-decisions` (CC-BY-4.0)
+  - `decisionmodels/sn92-generalist-train` (CC-BY-4.0)
+  - `totum-labs/plumb-data` (`kev_hard`, Apache-2.0)
+  - Programmatic rule, policy, and verification synthetic records (Apache-2.0)
+- **Anti-Contamination Screening:**
+  - **JevBench public `en/` (`231` cases):** `0` exact ID, `0` normalized-state, and `0` **8-gram** overlaps verified across all trained records.
+  - **DecisionBench full corpus (`23,900` rows):** `0` exact ID and `0` normalized-state overlaps verified across all source pools (`293,054` records); isolated raw-pool 8-gram matches (`0.19%`) were inspected and confirmed to be generic legal/network/financial boilerplate phrases (e.g., *"governed by the laws of the state of"*), not leaked benchmark items.
+  - *Upstream base caveat:* As with any pretrained LLM, upstream base pretraining exposure of `ByteDance/Ouro-2.6B` cannot be audited retroactively.
 
 ## 5. Calibration Methodology
 

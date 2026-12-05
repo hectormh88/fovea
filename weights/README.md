@@ -1,13 +1,21 @@
 # Fovea Adapter Weights
 
-Place the trained `Fovea` LoRA adapter and compact 32-symbol readout head under `weights/fovea-2.6b/`:
+Place the trained `Fovea` LoRA adapter, compact 32-symbol readout head, and native early-exit gate under `weights/fovea-2.6b/`:
 
 ```text
 weights/fovea-2.6b/
 ├── adapter_config.json
 ├── adapter_model.safetensors
+├── calibration.json
+├── early_exit_gate.pt
 ├── opt_head.pt
 └── ouro_config.json
 ```
 
-The upstream base model (`ByteDance/Ouro-2.6B`, Apache-2.0) is fetched automatically from Hugging Face Hub on first load. Binary weight files (`*.safetensors`, `*.pt`) are excluded from git tracking via `.gitignore`.
+Alternatively, pass a **Hugging Face Hub** repository ID directly (with optional immutable `--revision <commit-sha>`):
+
+```bash
+uv run fovea serve --adapter <org>/fovea-2.6b --revision <commit-sha> --fp8
+```
+
+The upstream base model (`ByteDance/Ouro-2.6B`, Apache-2.0) and any Hub-hosted adapter are fetched automatically via `huggingface_hub` on first load. Binary weight files (`*.safetensors`, `*.pt`) are excluded from git tracking via `.gitignore`.

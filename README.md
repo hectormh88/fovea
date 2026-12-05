@@ -99,8 +99,12 @@ uv run fovea serve --host 0.0.0.0 --port 8088
 # Native FP8 linear quantization on SM 8.9+ GPUs (~2.85-2.91 GB peak VRAM, ~1.3x faster)
 uv run fovea serve --host 0.0.0.0 --port 8088 --fp8
 
-# Customize default profile, early-exit threshold, or prefix-cache budget
-uv run fovea serve --profile fovea-adaptive --exit-threshold 0.90 --prefix-cache-max-tokens 4096 --fp8
+# Customize default profile, early-exit threshold, prefix-cache budget, or load directly from Hugging Face Hub
+uv run fovea serve --adapter <org>/fovea-2.6b --revision <commit-sha> --profile fovea-adaptive --fp8
+
+# Or run via Docker (CUDA 12.8 runtime, FP8 enabled by default)
+docker build -t fovea:0.2 .
+docker run --gpus all -p 8088:8088 -e FOVEA_ADAPTER=<org>/fovea-2.6b fovea:0.2
 ```
 
 ### 3. Call `/v1/systemone`

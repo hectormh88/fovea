@@ -10,7 +10,7 @@ import torch.nn as nn
 from fovea.facts import extract_facts, extract_question_facts
 from fovea.fp8 import FP8Linear, is_fp8_supported
 from fovea.metrics import compute_metrics, effective_temperature, fit_calibration_on_dev, fit_temperature_on_dev
-from fovea.model import LoopedPrefixCache, LoopedPrefixEntry
+from fovea.model import LoopedPrefixCache, LoopedPrefixEntry, _resolve_adapter_dir
 from fovea.types import DecisionOutput, calibrated_probs, normalize_question
 
 
@@ -117,6 +117,24 @@ class TestPrefixCacheUnit(unittest.TestCase):
         self.assertIsNotNone(cache.get((3,)))
         st = cache.stats()
         self.assertLessEqual(st.get("tokens", st.get("cached_tokens", cache._total_tokens)), 500)
+
+
+class TestAdapterResolution(unittest.TestCase):
+    def test_resolve_local_and_hub_and_invalid(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as td:
+            self.assertEqual(_resolve_adapter_dir(td), Path(td))
+
+        with patch("huggingface_hub.snapshot_download", return_value="/tmp/mock_hf_adapter") as mock_dl:
+            res = _resolve_adapter_dir("org/fovea-2.6b", revision="abc123")
+            self.assertEqual(res, Path("/tmp/mock_hf_adapter"))
+            mock_dl.assert_called_once_with(repo_id="org/fovea-2.6b", revision="abc123")
+
+        with self.assertRaises(FileNotFoundError):
+            _resolve_adapter_dir("/nonexistent/local/path/adapter")
 
 
 class TestFP8(unittest.TestCase):

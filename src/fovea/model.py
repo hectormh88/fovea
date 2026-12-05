@@ -244,6 +244,20 @@ def load_ouro_causal_lm(model_name: str = OURO_MODEL_ID) -> nn.Module:
     return model
 
 
+def _resolve_adapter_dir(adapter_dir: str | Path, revision: str | None = None) -> Path:
+    """Resolve a local adapter directory or download a Hugging Face Hub repo snapshot."""
+    p = Path(adapter_dir)
+    if p.is_dir():
+        return p
+    s = str(adapter_dir)
+    if "/" in s and not s.startswith(("/", ".", "~")):
+        from huggingface_hub import snapshot_download
+
+        local_dir = snapshot_download(repo_id=s, revision=revision)
+        return Path(local_dir)
+    raise FileNotFoundError(f"Adapter directory not found locally and not a valid Hub repo ID: {adapter_dir!r}")
+
+
 class FoveaModel(nn.Module):
     """0-output-token adaptive-depth looped decision model over ByteDance/Ouro-2.6B."""
 
@@ -558,13 +572,14 @@ class FoveaModel(nn.Module):
         cls,
         adapter_dir: str | Path,
         *,
+        revision: str | None = None,
         device: str = "cuda",
         merge: bool = True,
         fp8: bool = False,
         trainable: bool = False,
         train_gate: bool = False,
     ) -> "FoveaModel":
-        d = Path(adapter_dir)
+        d = _resolve_adapter_dir(adapter_dir, revision=revision)
         cfg = json.loads((d / "ouro_config.json").read_text(encoding="utf-8"))
         model_name = cfg.get("model_name", OURO_MODEL_ID)
         inst = cls.__new__(cls)

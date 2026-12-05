@@ -12,7 +12,7 @@ from typing import Any
 import torch
 
 from .metrics import effective_temperature
-from .model import OURO_MODEL_ID, FoveaCodec, FoveaModel, LoopedPrefixCache
+from .model import OURO_MODEL_ID, FoveaCodec, FoveaModel, LoopedPrefixCache, _resolve_adapter_dir
 from .types import DecisionOutput, calibrated_probs, normalize_question
 
 MODEL_PROFILES: dict[str, dict[str, Any]] = {
@@ -28,6 +28,7 @@ MODEL_PROFILES: dict[str, dict[str, Any]] = {
 @dataclass
 class FoveaConfig:
     adapter_dir: str = "weights/fovea-2.6b"
+    adapter_revision: str | None = None
     calibration_path: str = "calibration.json"
     device: str = "cuda"
     max_len: int = 4096
@@ -57,10 +58,11 @@ class Fovea:
         self.per_type_temps: dict[str, list[float]] = {}
         self.length_alpha: float = 0.0
         self.length_pivot: int = 512
+        self._resolved_adapter_dir = _resolve_adapter_dir(self.cfg.adapter_dir, revision=self.cfg.adapter_revision)
         self._load_calibration()
 
         self.model = FoveaModel.load_adapter(
-            self.cfg.adapter_dir,
+            self._resolved_adapter_dir,
             device=self.cfg.device,
             merge=True,
             fp8=self.cfg.fp8,
@@ -78,7 +80,11 @@ class Fovea:
     def _load_calibration(self) -> None:
         p = Path(self.cfg.calibration_path)
         if not p.exists():
-            return
+            alt = self._resolved_adapter_dir / "calibration.json"
+            if alt.exists():
+                p = alt
+            else:
+                return
         data = json.loads(p.read_text(encoding="utf-8"))
         tmap = data.get("temperatures") or {}
         if tmap:

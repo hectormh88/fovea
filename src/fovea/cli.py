@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -11,7 +12,16 @@ from .server import create_server
 
 
 def _add_engine_args(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--adapter", default="weights/fovea-2.6b", help="Trained Fovea LoRA adapter directory")
+    parser.add_argument(
+        "--adapter",
+        default=os.environ.get("FOVEA_ADAPTER", "weights/fovea-2.6b"),
+        help="Local adapter directory or Hugging Face Hub repo ID (or set FOVEA_ADAPTER)",
+    )
+    parser.add_argument(
+        "--revision",
+        default=os.environ.get("FOVEA_REVISION") or None,
+        help="Optional Hugging Face Hub commit SHA/tag for immutable adapter pinning",
+    )
     parser.add_argument("--calibration", default="calibration.json", help="Per-loop temperature calibration JSON")
     parser.add_argument("--profile", default="fovea-adaptive", choices=sorted(MODEL_PROFILES.keys()), help="Default operating profile")
     parser.add_argument("--max-loops", type=int, default=4, choices=[1, 2, 3, 4], help="Maximum internal reasoning loops (1..4)")
@@ -25,6 +35,7 @@ def _add_engine_args(parser: argparse.ArgumentParser) -> None:
 def _cfg_from_args(args: argparse.Namespace) -> FoveaConfig:
     return FoveaConfig(
         adapter_dir=args.adapter,
+        adapter_revision=args.revision,
         calibration_path=args.calibration,
         device=args.device,
         max_loops=args.max_loops,
