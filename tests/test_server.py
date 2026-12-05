@@ -50,6 +50,9 @@ class TestFoveaServer(unittest.TestCase):
         self.assertTrue(body["adapter_loaded"])
         self.assertIn("fovea-adaptive", body["profiles"])
         self.assertIn("prefix_cache", body)
+        self.assertIn("vram_allocated_mb", body)
+        self.assertIn("cached_bytes", body["prefix_cache"])
+        self.assertEqual(body["prefix_cache"]["kv_quant"], "fp8")
 
         code, _ = _http_json(f"{self.base}/v1/systemone", {"state": "x", "questions": {}})
         self.assertEqual(code, 401)
@@ -159,14 +162,29 @@ class TestFoveaServer(unittest.TestCase):
         q1 = {"type": "noul", "instructions": "Does the policy require manager approval?"}
         q2 = {"type": "choice", "instructions": "What is the topic?", "criteria": {"refunds": "Refund policy", "shipping": "Delivery"}}
         self.engine.prefix_cache.clear()
-        o1 = self.engine.decide(long_state, q1, model="fovea-deep")
-        o2 = self.engine.decide(long_state, q2, model="fovea-deep")
+        # Default mode ("multi"): a single-question request must NOT allocate any cached KV
+        o0 = self.engine.decide(long_state, q1, model="fovea-deep")
+        self.assertFalse(o0.prefix_cache_hit)
+        self.assertEqual(self.engine.prefix_cache.stats()["entries"], 0)
+        # Explicit opt-in caches (FP8 KV) and the second question hits
+        o1 = self.engine.decide(long_state, q1, model="fovea-deep", use_prefix_cache=True)
+        o2 = self.engine.decide(long_state, q2, model="fovea-deep", use_prefix_cache=True)
         self.assertFalse(o1.prefix_cache_hit)
         self.assertTrue(o2.prefix_cache_hit)
+        self.assertGreater(self.engine.prefix_cache.stats()["cached_bytes"], 0)
         self.engine.prefix_cache.clear()
         o2_uncached = self.engine.decide(long_state, q2, model="fovea-deep")
         max_diff = max(abs(o2.probabilities[k] - o2_uncached.probabilities[k]) for k in o2.probabilities)
         self.assertLess(max_diff, 0.01)
+
+        # Multi-question /v1/systemone auto-enables the cache and exposes telemetry
+        self.engine.prefix_cache.clear()
+        resp = self.engine.decide_systemone(long_state, {"a": q1, "b": q2}, model="fovea-deep")
+        self.assertEqual(resp["metadata"]["prefix_cache_hits"], 1)
+        for key in ("truncated", "original_tokens", "kv_cache_bytes", "peak_vram_mb"):
+            self.assertIn(key, resp["metadata"])
+        self.assertFalse(resp["metadata"]["truncated"]["a"])
+        self.engine.prefix_cache.clear()
 
     def test_fp8_inference_smoke(self):
         if not is_fp8_supported("cuda"):

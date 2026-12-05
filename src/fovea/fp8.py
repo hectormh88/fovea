@@ -106,3 +106,19 @@ def quantize_linear_fp8(module: nn.Module) -> int:
         else:
             replaced += quantize_linear_fp8(child)
     return replaced
+
+
+def quantize_kv_fp8(t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-vector (last dim) dynamic float8_e4m3fn quantization for KV cache storage.
+
+    Returns `(q, scale)` where `q` is float8 and `scale` is bf16 with shape `[..., 1]`.
+    Works on any device that supports float8 storage casts (no `_scaled_mm` required).
+    """
+    scale = t.abs().amax(dim=-1, keepdim=True).float().clamp(min=1e-12) / 448.0
+    q = (t.float() / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    return q, scale.to(torch.bfloat16)
+
+
+def dequantize_kv_fp8(q: torch.Tensor, scale: torch.Tensor, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+    """Inverse of `quantize_kv_fp8`."""
+    return q.to(dtype) * scale.to(dtype)

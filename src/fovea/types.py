@@ -25,6 +25,9 @@ class DecisionOutput:
     output_tokens: int
     latency_ms: float
     prefix_cache_hit: bool = False
+    original_tokens: int = 0
+    truncated: bool = False
+    peak_vram_mb: float = 0.0
 
     def to_systemone_answer(self) -> dict[str, Any]:
         """Format answer strictly matching TypeSafe /v1/systemone and JevBench v1.5 contracts."""
@@ -58,8 +61,14 @@ class DecisionOutput:
             "exit_reason": self.exit_reason,
             "facts_used": self.facts_used,
             "prefix_cache_hit": self.prefix_cache_hit,
-            "usage": {"input_tokens": self.input_tokens, "output_tokens": self.output_tokens},
+            "usage": {
+                "input_tokens": self.input_tokens,
+                "output_tokens": self.output_tokens,
+                "original_tokens": self.original_tokens or self.input_tokens,
+                "truncated": self.truncated,
+            },
             "latency_ms": self.latency_ms,
+            "peak_vram_mb": self.peak_vram_mb,
         }
 
 

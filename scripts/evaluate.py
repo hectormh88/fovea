@@ -71,10 +71,12 @@ def evaluate_dataset(
     fp8: bool = False,
     write_calibration: Path | None = None,
     out_json: Path | None = None,
+    max_len: int = 8192,
+    stability_kl: float | None = None,
 ) -> dict[str, Any]:
     torch.cuda.reset_peak_memory_stats()
     model = FoveaModel.load_adapter(adapter_dir, device="cuda", merge=True, fp8=fp8)
-    codec = FoveaCodec(OURO_MODEL_ID, max_len=4096, universal_facts=True)
+    codec = FoveaCodec(OURO_MODEL_ID, max_len=max_len, universal_facts=True)
     raws = read_jsonl(dataset_path)
 
     cal: dict[str, Any] = dict(calibration or {})
@@ -95,7 +97,7 @@ def evaluate_dataset(
     lat_step = max(1, len(raws) // adapt_latency_sample) if adapt_latency_sample > 0 else 1
 
     if raws:
-        ids0, labels0, _ = codec.encode_record(normalize_record(raws[0]), max_len=4096)
+        ids0, labels0, _ = codec.encode_record(normalize_record(raws[0]), max_len=max_len)
         x0 = torch.tensor([ids0], dtype=torch.long, device="cuda")
         m0 = torch.ones_like(x0)
         lp0 = torch.tensor([len(ids0) - 1], dtype=torch.long, device="cuda")
@@ -107,7 +109,7 @@ def evaluate_dataset(
     for idx, raw in enumerate(raws, 1):
         rec = normalize_record(raw)
         qtype = str(rec["question"]["type"])
-        ids, labels, _ = codec.encode_record(rec, max_len=4096)
+        ids, labels, _ = codec.encode_record(rec, max_len=max_len)
         exp_canon = labels[expected_index(raw, labels)]
         x = torch.tensor([ids], dtype=torch.long, device="cuda")
         m = torch.ones_like(x)
@@ -137,6 +139,7 @@ def evaluate_dataset(
                     early_exit_conf=early_exit_conf,
                     early_exit_temp=t_ex,
                     early_exit_gate_thr=early_exit_gate,
+                    early_exit_stability_kl=stability_kl,
                 )
                 torch.cuda.synchronize()
                 adapt_lat_ms.append((time.perf_counter() - ta) * 1000.0)
@@ -144,12 +147,19 @@ def evaluate_dataset(
                 adapt_logits.append([float(v) for v in out_a["logits_steps"][-1][0].float().cpu().numpy()])
             else:
                 chosen_u = k_ut
+                prev_pp = None
                 for u in range(k_ut - 1):
                     if early_exit_conf is not None:
-                        p_u = F.softmax(out["logits_steps"][u][0] / max(float(t_ex[u]), 1e-3), dim=-1)
+                        p_u = F.softmax(out["logits_steps"][u][0].float() / max(float(t_ex[u]), 1e-3), dim=-1)
                         if float(p_u.max().item()) >= early_exit_conf:
-                            chosen_u = u + 1
-                            break
+                            if u == 0 or stability_kl is None or prev_pp is None:
+                                chosen_u = u + 1
+                                break
+                            kl_u = float((p_u * (p_u.clamp(min=1e-12).log() - prev_pp.clamp(min=1e-12).log())).sum().item())
+                            if int(p_u.argmax().item()) == int(prev_pp.argmax().item()) and kl_u <= stability_kl:
+                                chosen_u = u + 1
+                                break
+                        prev_pp = p_u
                     elif early_exit_gate is not None:
                         if gate_probs_by_ut[u + 1][-1] >= early_exit_gate:
                             chosen_u = u + 1
@@ -225,6 +235,27 @@ def evaluate_dataset(
         ut1_to_final = {"fixed": fixed, "broke": broke, "net": fixed - broke, "changed_pct": round(changed / len(raws) * 100, 2)}
 
     tier_breakdown = {}
+    length_buckets: dict[str, Any] = {}
+    for lo, hi in ((0, 512), (512, 1024), (1024, 2048), (2048, 4096), (4096, 10**9)):
+        idx_b = [j for j, nt in enumerate(n_toks_all) if lo < nt <= hi]
+        if idx_b:
+            mb = compute_metrics(
+                [final_lgs[j] for j in idx_b],
+                [labels_all[j] for j in idx_b],
+                [exp_all[j] for j in idx_b],
+                temperature=[t_fin_vec[j] for j in idx_b],
+            )
+            entry_b: dict[str, Any] = {"n": len(idx_b), "acc": round(mb["acc"] * 100, 2), "ece": round(mb["ece"], 4)}
+            if adapt_logits:
+                mba = compute_metrics(
+                    [adapt_logits[j] for j in idx_b],
+                    [labels_all[j] for j in idx_b],
+                    [exp_all[j] for j in idx_b],
+                    temperature=[adapt_temps_used[j] for j in idx_b],
+                )
+                entry_b["adapt_acc"] = round(mba["acc"] * 100, 2)
+                entry_b["adapt_mean_ut"] = round(float(np.mean([adapt_steps[j] for j in idx_b])), 2)
+            length_buckets[f"{lo}-{hi if hi < 10**8 else 'inf'}"] = entry_b
     if any(tiers_all):
         for tr in ("easy", "standard", "hard"):
             idx_t = [j for j, t in enumerate(tiers_all) if t == tr]
@@ -361,6 +392,9 @@ def evaluate_dataset(
         "ut1_to_final": ut1_to_final,
         "long_gt1024": {"n": len(long_idx), "acc": round(long_m["acc"] * 100, 2), "ece": round(long_m["ece"], 4)} if long_m else None,
         "tier_breakdown": tier_breakdown,
+        "length_buckets": length_buckets,
+        "max_len": max_len,
+        "stability_kl": stability_kl,
         "suite_breakdown": suite_breakdown,
         "adaptive": adapt_summary,
         "calibration_used": {
@@ -402,6 +436,8 @@ def main() -> None:
     ap.add_argument("--early-exit-gate", type=float, default=None)
     ap.add_argument("--adapt-latency-sample", type=int, default=0)
     ap.add_argument("--fp8", action="store_true")
+    ap.add_argument("--max-len", type=int, default=8192)
+    ap.add_argument("--stability-kl-max", type=float, default=None, help="Stability-gated early exit: max KL(p_u || p_{u-1}) at loops 2-3")
     ap.add_argument("--out", default=None)
     args = ap.parse_args()
 
@@ -425,6 +461,8 @@ def main() -> None:
         fp8=args.fp8,
         write_calibration=Path(args.write_calibration) if args.write_calibration else None,
         out_json=Path(args.out) if args.out else None,
+        max_len=args.max_len,
+        stability_kl=args.stability_kl_max,
     )
     print(json.dumps(res, indent=2, ensure_ascii=False), flush=True)
 

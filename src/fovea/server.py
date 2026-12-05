@@ -56,6 +56,11 @@ def create_server(
                     "fp8": engine.model._fp8_layers > 0,
                     "max_loops": engine.cfg.max_loops,
                     "exit_threshold": engine.cfg.exit_threshold,
+                    "stability_kl_max": engine.cfg.stability_kl_max,
+                    "max_len": engine.cfg.max_len,
+                    "prefix_cache_mode": engine.cfg.prefix_cache_mode,
+                    "vram_allocated_mb": round(engine._vram_mb()[0], 1),
+                    "vram_reserved_mb": round(engine._vram_mb()[1], 1),
                     "prefix_cache": engine.cache_stats(),
                     "profiles": sorted(MODEL_PROFILES.keys()),
                 })
@@ -78,6 +83,7 @@ def create_server(
                         body["state"],
                         body["questions"],
                         model=body.get("model"),
+                        use_prefix_cache=body.get("cache_prefix"),
                     )
                     self._send_json(200, resp)
                 except ValueError as exc:
@@ -96,6 +102,7 @@ def create_server(
                         body["question"],
                         labels=body.get("labels"),
                         model=body.get("model"),
+                        use_prefix_cache=body.get("cache_prefix"),
                     )
                     self._send_json(200, out.to_dict())
                 except ValueError as exc:

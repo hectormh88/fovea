@@ -27,7 +27,12 @@ def _add_engine_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--max-loops", type=int, default=4, choices=[1, 2, 3, 4], help="Maximum internal reasoning loops (1..4)")
     parser.add_argument("--exit-threshold", type=float, default=0.95, help="Calibrated confidence threshold for dynamic early exit")
     parser.add_argument("--fp8", action="store_true", help="Quantize merged linear layers to native FP8 on SM 8.9+ GPUs (~3 GB VRAM)")
-    parser.add_argument("--prefix-cache-max-tokens", type=int, default=4096, help="Max total cached prefix tokens across LRU entries (0 to disable)")
+    parser.add_argument("--prefix-cache-max-tokens", type=int, default=16384, help="Max total cached prefix tokens across LRU entries (0 to disable)")
+    parser.add_argument("--prefix-cache-mode", default="multi", choices=["multi", "auto", "off"], help="multi: cache only multi-question requests (default); auto: also cache long single questions; off")
+    parser.add_argument("--prefix-cache-max-mb", type=int, default=None, help="Prefix-cache byte budget in MiB (default: auto, free-VRAM aware, <= 3 GiB; 0 disables)")
+    parser.add_argument("--kv-quant", default="fp8", choices=["fp8", "bf16"], help="Storage precision of cached prefix KV (fp8 halves cache memory)")
+    parser.add_argument("--max-len", type=int, default=8192, help="Maximum prompt tokens before head+tail truncation (response reports `truncated`)")
+    parser.add_argument("--stability-kl-max", type=float, default=0.10, help="Max KL(p_u || p_{u-1}) for a stability-gated early exit at loops 2-3 (adaptive profile)")
     parser.add_argument("--no-facts", action="store_true", help="Disable deterministic calendar/currency/verification facts")
     parser.add_argument("--device", default="cuda", help="Inference device (default: cuda)")
 
@@ -42,6 +47,11 @@ def _cfg_from_args(args: argparse.Namespace) -> FoveaConfig:
         exit_threshold=args.exit_threshold,
         fp8=args.fp8,
         prefix_cache_max_tokens=args.prefix_cache_max_tokens,
+        prefix_cache_mode=args.prefix_cache_mode,
+        prefix_cache_max_mb=args.prefix_cache_max_mb,
+        kv_quant=args.kv_quant,
+        max_len=args.max_len,
+        stability_kl_max=args.stability_kl_max,
         universal_facts=not args.no_facts,
         default_profile=args.profile,
     )

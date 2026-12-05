@@ -19,7 +19,7 @@ from transformers.masking_utils import create_causal_mask
 from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
 
 from .facts import extract_facts, extract_question_facts
-from .fp8 import is_fp8_supported, quantize_linear_fp8
+from .fp8 import dequantize_kv_fp8, is_fp8_supported, quantize_kv_fp8, quantize_linear_fp8
 from .types import question_parts, render_state
 
 SYMBOLS = list("ABCDEFGHIJKLMNOPQRSTUVWXYZ") + list("123456")
@@ -27,17 +27,38 @@ OURO_MODEL_ID = "ByteDance/Ouro-2.6B"
 OURO_LORA_TARGETS = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
 
 
-class _OuroWriteCache:
-    """Minimal cache adapter capturing `(k, v)` tensors for one UT loop during prefix prefill."""
+def _tensor_bytes(x: Any) -> int:
+    if isinstance(x, torch.Tensor):
+        return int(x.numel() * x.element_size())
+    if isinstance(x, (tuple, list)):
+        return sum(_tensor_bytes(i) for i in x)
+    return 0
 
-    def __init__(self, n_layers: int, ut_idx: int):
+
+def _maybe_dequant(x: Any, dtype: torch.dtype) -> torch.Tensor:
+    if isinstance(x, tuple):
+        return dequantize_kv_fp8(x[0], x[1], dtype)
+    return x
+
+
+class _OuroWriteCache:
+    """Minimal cache adapter capturing `(k, v)` tensors for one UT loop during prefix prefill.
+
+    With `kv_quant="fp8"` the stored tensors are `((kq, ks), (vq, vs))` float8 + bf16 scales (~49% smaller).
+    """
+
+    def __init__(self, n_layers: int, ut_idx: int, kv_quant: str = "bf16"):
         self.n_layers = n_layers
         self.ut_idx = ut_idx
-        self.kv: list[tuple[torch.Tensor, torch.Tensor] | None] = [None] * n_layers
+        self.kv_quant = kv_quant
+        self.kv: list[Any] = [None] * n_layers
 
     def update(self, key_states: torch.Tensor, value_states: torch.Tensor, layer_idx: int, cache_kwargs: Any = None):
         local_idx = layer_idx - self.ut_idx * self.n_layers
-        self.kv[local_idx] = (key_states.detach(), value_states.detach())
+        if self.kv_quant == "fp8":
+            self.kv[local_idx] = (quantize_kv_fp8(key_states.detach()), quantize_kv_fp8(value_states.detach()))
+        else:
+            self.kv[local_idx] = (key_states.detach(), value_states.detach())
         return key_states, value_states
 
     def get_seq_length(self, layer_idx: int = 0) -> int:
@@ -47,15 +68,22 @@ class _OuroWriteCache:
 class _OuroReadOnlyPrefixCache:
     """Read-only cache adapter that concatenates cached prefix `(k, v)` with tail `(k, v)` without mutating cache."""
 
-    def __init__(self, prefix_kv: list[tuple[torch.Tensor, torch.Tensor]], n_layers: int, ut_idx: int):
+    def __init__(self, prefix_kv: list[Any], n_layers: int, ut_idx: int):
         self.prefix_kv = prefix_kv
         self.n_layers = n_layers
         self.ut_idx = ut_idx
-        self._prefix_len = int(prefix_kv[0][0].shape[2]) if prefix_kv else 0
+        if prefix_kv:
+            first = prefix_kv[0][0]
+            first = first[0] if isinstance(first, tuple) else first
+            self._prefix_len = int(first.shape[2])
+        else:
+            self._prefix_len = 0
 
     def update(self, key_states: torch.Tensor, value_states: torch.Tensor, layer_idx: int, cache_kwargs: Any = None):
         local_idx = layer_idx - self.ut_idx * self.n_layers
         pk, pv = self.prefix_kv[local_idx]
+        pk = _maybe_dequant(pk, key_states.dtype)
+        pv = _maybe_dequant(pv, value_states.dtype)
         return torch.cat([pk, key_states], dim=2), torch.cat([pv, value_states], dim=2)
 
     def get_seq_length(self, layer_idx: int = 0) -> int:
@@ -68,23 +96,71 @@ class LoopedPrefixEntry:
 
     prefix_len: int
     h_in: torch.Tensor  # [1, L_p, D] input to next uncomputed UT loop
-    kv_per_ut: list[list[tuple[torch.Tensor, torch.Tensor]]] = field(default_factory=list)
+    kv_per_ut: list[list[Any]] = field(default_factory=list)
+
+    def nbytes(self) -> int:
+        return _tensor_bytes(self.h_in) + _tensor_bytes(self.kv_per_ut)
 
 
 class LoopedPrefixCache:
-    """LRU cache of looped prefix KV states bounded by both entry count and total cached tokens."""
+    """LRU cache of looped prefix KV states bounded by entry count, total tokens and (optionally) bytes.
 
-    def __init__(self, max_entries: int = 4, max_total_tokens: int = 4096):
+    `max_bytes=None` -> automatic budget: `min(max_auto_bytes, free_vram_fraction * (free + cached))`.
+    `max_bytes=0` disables the cache.
+    """
+
+    def __init__(
+        self,
+        max_entries: int = 4,
+        max_total_tokens: int = 16384,
+        max_bytes: int | None = None,
+        free_vram_fraction: float = 0.35,
+        max_auto_bytes: int = 3 * 1024**3,
+        kv_quant: str = "fp8",
+    ):
         self.max_entries = max(0, int(max_entries))
         self.max_total_tokens = max(0, int(max_total_tokens))
+        self.max_bytes = None if max_bytes is None else max(0, int(max_bytes))
+        self.free_vram_fraction = float(free_vram_fraction)
+        self.max_auto_bytes = int(max_auto_bytes)
+        self.kv_quant = kv_quant
         self._store: OrderedDict[tuple[int, ...], LoopedPrefixEntry] = OrderedDict()
         self._total_tokens = 0
+        self._total_bytes = 0
         self.hits = 0
         self.misses = 0
 
     @property
     def enabled(self) -> bool:
-        return self.max_entries > 0 and self.max_total_tokens > 0
+        return self.max_entries > 0 and self.max_total_tokens > 0 and (self.max_bytes is None or self.max_bytes > 0)
+
+    def effective_max_bytes(self) -> int:
+        if self.max_bytes is not None:
+            return self.max_bytes
+        if torch.cuda.is_available():
+            free, _ = torch.cuda.mem_get_info()
+            return min(self.max_auto_bytes, int((free + self._total_bytes) * self.free_vram_fraction))
+        return self.max_auto_bytes
+
+    def sync(self, key: tuple[int, ...]) -> bool:
+        """Recompute byte accounting after an entry grew; evict other LRU entries. Returns True if within budget."""
+        self._total_bytes = sum(e.nbytes() for e in self._store.values())
+        limit = self.effective_max_bytes()
+        for k in list(self._store.keys()):
+            if self._total_bytes <= limit:
+                break
+            if k == key:
+                continue
+            ev = self._store.pop(k)
+            self._total_bytes -= ev.nbytes()
+            self._total_tokens -= ev.prefix_len
+        return self._total_bytes <= limit
+
+    def evict(self, key: tuple[int, ...]) -> None:
+        ev = self._store.pop(key, None)
+        if ev is not None:
+            self._total_tokens -= ev.prefix_len
+            self._total_bytes = sum(e.nbytes() for e in self._store.values())
 
     def get(self, key: tuple[int, ...]) -> LoopedPrefixEntry | None:
         if not self.enabled:
@@ -111,16 +187,21 @@ class LoopedPrefixCache:
             del ev
         self._store[key] = entry
         self._total_tokens += entry.prefix_len
+        self._total_bytes = sum(e.nbytes() for e in self._store.values())
 
     def clear(self) -> None:
         self._store.clear()
         self._total_tokens = 0
+        self._total_bytes = 0
 
-    def stats(self) -> dict[str, int]:
+    def stats(self) -> dict[str, Any]:
         return {
             "entries": len(self._store),
             "cached_tokens": self._total_tokens,
             "max_total_tokens": self.max_total_tokens,
+            "cached_bytes": int(self._total_bytes),
+            "max_bytes": self.max_bytes,
+            "kv_quant": self.kv_quant,
             "hits": self.hits,
             "misses": self.misses,
         }
@@ -129,7 +210,7 @@ class LoopedPrefixCache:
 class FoveaCodec:
     """State-first prompt formatter and batch collator for Ouro-2.6B."""
 
-    def __init__(self, model_name: str = OURO_MODEL_ID, max_len: int = 4096, universal_facts: bool = True):
+    def __init__(self, model_name: str = OURO_MODEL_ID, max_len: int = 8192, universal_facts: bool = True):
         self.model_name = model_name
         self.tok = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
         if self.tok.pad_token_id is None:
@@ -148,8 +229,10 @@ class FoveaCodec:
         tail = room - head
         return s_ids[:head] + (s_ids[-tail:] if tail > 0 else [])
 
-    def encode_split(self, rec: dict[str, Any], *, max_len: int | None = None) -> tuple[list[int], list[int], list[str], bool]:
-        """Split prompt into `(prefix_ids, tail_ids, labels, facts_used)` for exact prefix caching."""
+    def encode_split_with_meta(
+        self, rec: dict[str, Any], *, max_len: int | None = None
+    ) -> tuple[list[int], list[int], list[str], bool, int, bool]:
+        """Like `encode_split` but also returns `(original_tokens, truncated)` for honest telemetry."""
         ml = self.max_len if max_len is None else max_len
         st = "Context:\n" + render_state(rec["state"])
         blk = extract_facts(rec["state"], universal=self.universal_facts)
@@ -173,9 +256,16 @@ class FoveaCodec:
         s_ids = self.tok.encode(st, add_special_tokens=False)
         t_ids = self.tok.encode("\n".join(lines), add_special_tokens=False)
         room = max(16, ml - len(self.prefix_ids) - len(self.suffix_ids) - len(t_ids))
+        truncated = len(s_ids) > room
+        original_tokens = len(self.prefix_ids) + len(s_ids) + len(t_ids) + len(self.suffix_ids)
         prefix = self.prefix_ids + self._truncate_state(s_ids, room)
         tail = t_ids + self.suffix_ids
-        return prefix, tail, [k for k, _ in opts], facts_used
+        return prefix, tail, [k for k, _ in opts], facts_used, original_tokens, truncated
+
+    def encode_split(self, rec: dict[str, Any], *, max_len: int | None = None) -> tuple[list[int], list[int], list[str], bool]:
+        """Split prompt into `(prefix_ids, tail_ids, labels, facts_used)` for exact prefix caching."""
+        prefix, tail, labels, facts_used, _, _ = self.encode_split_with_meta(rec, max_len=max_len)
+        return prefix, tail, labels, facts_used
 
     def encode_record(self, rec: dict[str, Any], *, max_len: int | None = None) -> tuple[list[int], list[str], bool]:
         prefix, tail, labels, facts_used = self.encode_split(rec, max_len=max_len)
@@ -256,6 +346,62 @@ def _resolve_adapter_dir(adapter_dir: str | Path, revision: str | None = None) -
         local_dir = snapshot_download(repo_id=s, revision=revision)
         return Path(local_dir)
     raise FileNotFoundError(f"Adapter directory not found locally and not a valid Hub repo ID: {adapter_dir!r}")
+
+
+class _ChunkedMLP(nn.Module):
+    """Exact position-wise MLP wrapper that bounds activation peaks on long prompts (inference only)."""
+
+    def __init__(self, mlp: nn.Module, chunk_size: int = 4096):
+        super().__init__()
+        self.mlp = mlp
+        self.chunk_size = max(1, int(chunk_size))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.shape[1] <= self.chunk_size or torch.is_grad_enabled():
+            return self.mlp(x)
+        c = self.chunk_size
+        return torch.cat([self.mlp(x[:, i : i + c, :]) for i in range(0, x.shape[1], c)], dim=1)
+
+
+def _install_chunked_mlp(base_m: Any, chunk_size: int = 4096) -> int:
+    n = 0
+    for layer in base_m.layers:
+        if not isinstance(layer.mlp, _ChunkedMLP):
+            layer.mlp = _ChunkedMLP(layer.mlp, chunk_size)
+            n += 1
+    return n
+
+
+def _exit_decision(
+    lg: torch.Tensor,
+    gt: torch.Tensor,
+    current_ut: int,
+    early_exit_conf: float | None,
+    early_exit_temp: float | list[float],
+    early_exit_gate_thr: float | None,
+    stability_kl: float | None,
+    require_same_argmax: bool,
+    prev_p: torch.Tensor | None,
+) -> tuple[str | None, torch.Tensor | None]:
+    """Decide whether to stop looping after `current_ut`. Returns `(exit_reason | None, p_current)`."""
+    if early_exit_conf is not None:
+        t_u = (
+            float(early_exit_temp[current_ut])
+            if isinstance(early_exit_temp, (list, tuple))
+            else float(early_exit_temp)
+        )
+        p = F.softmax(lg[0].float() / max(t_u, 1e-3), dim=-1)
+        if float(p.max().item()) >= early_exit_conf:
+            if current_ut == 0 or stability_kl is None or prev_p is None:
+                return "confidence_threshold", p
+            same = (not require_same_argmax) or int(p.argmax().item()) == int(prev_p.argmax().item())
+            kl = float((p * (p.clamp(min=1e-12).log() - prev_p.clamp(min=1e-12).log())).sum().item())
+            if same and kl <= stability_kl:
+                return "confidence_stability", p
+        return None, p
+    if early_exit_gate_thr is not None and float(torch.sigmoid(gt[0]).item()) >= early_exit_gate_thr:
+        return "early_exit_gate", None
+    return None, None
 
 
 class FoveaModel(nn.Module):
@@ -376,12 +522,17 @@ class FoveaModel(nn.Module):
         early_exit_conf: float | None = None,
         early_exit_temp: float | list[float] = 1.0,
         early_exit_gate_thr: float | None = None,
+        early_exit_stability_kl: float | None = None,
+        early_exit_require_same_argmax: bool = True,
     ) -> dict[str, Any]:
         """Run 1..k_ut native Universal Transformer loops with optional true dynamic early exit (batch=1)."""
         base_m = self._ouro_model
         dev = input_ids.device
         bsz, seq_len = input_ids.shape
+        if attention_mask is not None and bsz == 1 and bool(attention_mask.all()):
+            attention_mask = None
         head_w = self.opt_head if n_options is None else self.opt_head[:n_options]
+        prev_p: torch.Tensor | None = None
 
         with torch.autocast("cuda", dtype=torch.bfloat16):
             inputs_embeds = base_m.embed_tokens(input_ids)
@@ -432,20 +583,13 @@ class FoveaModel(nn.Module):
                 gate_steps.append(gt)
 
                 if not torch.is_grad_enabled() and bsz == 1 and current_ut < k_ut - 1:
-                    if early_exit_conf is not None:
-                        t_u = (
-                            float(early_exit_temp[current_ut])
-                            if isinstance(early_exit_temp, (list, tuple))
-                            else float(early_exit_temp)
-                        )
-                        p = F.softmax(lg[0] / max(t_u, 1e-3), dim=-1)
-                        if float(p.max().item()) >= early_exit_conf:
-                            exit_reason = "confidence_threshold"
-                            break
-                    elif early_exit_gate_thr is not None:
-                        if float(torch.sigmoid(gt[0]).item()) >= early_exit_gate_thr:
-                            exit_reason = "early_exit_gate"
-                            break
+                    reason, prev_p = _exit_decision(
+                        lg, gt, current_ut, early_exit_conf, early_exit_temp, early_exit_gate_thr,
+                        early_exit_stability_kl, early_exit_require_same_argmax, prev_p,
+                    )
+                    if reason is not None:
+                        exit_reason = reason
+                        break
 
         return {
             "logits_steps": logits_steps,
@@ -466,12 +610,16 @@ class FoveaModel(nn.Module):
         early_exit_conf: float | None = None,
         early_exit_temp: float | list[float] = 1.0,
         early_exit_gate_thr: float | None = None,
+        early_exit_stability_kl: float | None = None,
+        early_exit_require_same_argmax: bool = True,
     ) -> dict[str, Any]:
         """Run 1..k_ut loops reusing lazily cached per-loop KV states for `prefix_ids` (batch=1)."""
         base_m = self._ouro_model
         dev = self.opt_head.device
         n_layers = len(base_m.layers)
         head_w = self.opt_head if n_options is None else self.opt_head[:n_options]
+        prev_p: torch.Tensor | None = None
+        oversized = False
 
         key = tuple(prefix_ids)
         entry = cache.get(key)
@@ -507,13 +655,15 @@ class FoveaModel(nn.Module):
             for current_ut in range(k_ut):
                 # Lazily compute and cache prefix KV for this UT loop if not yet populated
                 if current_ut >= len(entry.kv_per_ut):
-                    w_cache = _OuroWriteCache(n_layers=n_layers, ut_idx=current_ut)
+                    w_cache = _OuroWriteCache(n_layers=n_layers, ut_idx=current_ut, kv_quant=cache.kv_quant)
                     h_p = self._run_chunk(
                         base_m.layers, entry.h_in, p_mask, p_pos, p_rope,
                         current_ut, past_key_value=w_cache, use_cache=True,
                     )
                     entry.h_in = base_m.norm(h_p).detach()
                     entry.kv_per_ut.append([kv for kv in w_cache.kv if kv is not None])
+                    if not cache.sync(key):
+                        oversized = True
 
                 ro_cache = _OuroReadOnlyPrefixCache(entry.kv_per_ut[current_ut], n_layers=n_layers, ut_idx=current_ut)
                 h_tail = self._run_chunk(
@@ -528,20 +678,16 @@ class FoveaModel(nn.Module):
                 gate_steps.append(gt)
 
                 if current_ut < k_ut - 1:
-                    if early_exit_conf is not None:
-                        t_u = (
-                            float(early_exit_temp[current_ut])
-                            if isinstance(early_exit_temp, (list, tuple))
-                            else float(early_exit_temp)
-                        )
-                        p = F.softmax(lg[0] / max(t_u, 1e-3), dim=-1)
-                        if float(p.max().item()) >= early_exit_conf:
-                            exit_reason = "confidence_threshold"
-                            break
-                    elif early_exit_gate_thr is not None:
-                        if float(torch.sigmoid(gt[0]).item()) >= early_exit_gate_thr:
-                            exit_reason = "early_exit_gate"
-                            break
+                    reason, prev_p = _exit_decision(
+                        lg, gt, current_ut, early_exit_conf, early_exit_temp, early_exit_gate_thr,
+                        early_exit_stability_kl, early_exit_require_same_argmax, prev_p,
+                    )
+                    if reason is not None:
+                        exit_reason = reason
+                        break
+
+        if oversized:
+            cache.evict(key)
 
         return {
             "logits_steps": logits_steps,
@@ -578,6 +724,7 @@ class FoveaModel(nn.Module):
         fp8: bool = False,
         trainable: bool = False,
         train_gate: bool = False,
+        mlp_chunk_size: int = 4096,
     ) -> "FoveaModel":
         d = _resolve_adapter_dir(adapter_dir, revision=revision)
         cfg = json.loads((d / "ouro_config.json").read_text(encoding="utf-8"))
@@ -640,6 +787,8 @@ class FoveaModel(nn.Module):
                 torch.cuda.empty_cache()
             else:
                 inst.to(device)
+            if mlp_chunk_size and mlp_chunk_size > 0:
+                _install_chunked_mlp(merged, mlp_chunk_size)
         else:
             inst.backbone = peft_m
             inst._merged = False

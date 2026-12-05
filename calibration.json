@@ -30,5 +30,6 @@
   "length_alpha": 0.0,
   "length_pivot": 512,
   "adaptive_exit_threshold": 0.9,
-  "fast_exit_threshold": 0.85
+  "fast_exit_threshold": 0.85,
+  "adaptive_stability_kl_max": 0.1
 }

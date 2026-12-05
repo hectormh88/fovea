@@ -8,9 +8,9 @@ import torch
 import torch.nn as nn
 
 from fovea.facts import extract_facts, extract_question_facts
-from fovea.fp8 import FP8Linear, is_fp8_supported
+from fovea.fp8 import FP8Linear, dequantize_kv_fp8, is_fp8_supported, quantize_kv_fp8
 from fovea.metrics import compute_metrics, effective_temperature, fit_calibration_on_dev, fit_temperature_on_dev
-from fovea.model import LoopedPrefixCache, LoopedPrefixEntry, _resolve_adapter_dir
+from fovea.model import FoveaCodec, LoopedPrefixCache, LoopedPrefixEntry, _ChunkedMLP, _exit_decision, _resolve_adapter_dir
 from fovea.types import DecisionOutput, calibrated_probs, normalize_question
 
 
@@ -117,6 +117,77 @@ class TestPrefixCacheUnit(unittest.TestCase):
         self.assertIsNotNone(cache.get((3,)))
         st = cache.stats()
         self.assertLessEqual(st.get("tokens", st.get("cached_tokens", cache._total_tokens)), 500)
+
+
+class TestElasticMemory(unittest.TestCase):
+    def test_kv_fp8_quant_roundtrip(self):
+        torch.manual_seed(0)
+        t = torch.randn(1, 16, 64, 128, dtype=torch.bfloat16)
+        q, s = quantize_kv_fp8(t)
+        back = dequantize_kv_fp8(q, s, torch.bfloat16)
+        cos = torch.nn.functional.cosine_similarity(t.float().flatten(), back.float().flatten(), dim=0).item()
+        self.assertGreater(cos, 0.999)
+        stored = q.numel() * q.element_size() + s.numel() * s.element_size()
+        self.assertLess(stored, 0.55 * t.numel() * t.element_size())
+
+    def test_prefix_cache_byte_budget_eviction(self):
+        cache = LoopedPrefixCache(max_entries=4, max_total_tokens=100000, max_bytes=3000)
+        mk = lambda: LoopedPrefixEntry(prefix_len=10, h_in=torch.zeros(1000, dtype=torch.uint8))
+        for k in ((1,), (2,), (3,)):
+            cache.put(k, mk())
+        self.assertTrue(cache.sync((3,)))
+        self.assertEqual(cache.stats()["cached_bytes"], 3000)
+        cache.put((4,), mk())
+        self.assertTrue(cache.sync((4,)))
+        st = cache.stats()
+        self.assertLessEqual(st["cached_bytes"], 3000)
+        self.assertIsNone(cache.get((1,)))  # LRU evicted by byte budget
+        self.assertIsNotNone(cache.get((4,)))
+        disabled = LoopedPrefixCache(max_bytes=0)
+        self.assertFalse(disabled.enabled)
+
+    def test_chunked_mlp_exact_parity(self):
+        torch.manual_seed(0)
+        mlp = nn.Sequential(nn.Linear(32, 64), nn.SiLU(), nn.Linear(64, 32))
+        x = torch.randn(1, 50, 32)
+        with torch.no_grad():
+            ref = mlp(x)
+            out = _ChunkedMLP(mlp, chunk_size=16)(x)
+        self.assertTrue(torch.allclose(ref, out, atol=1e-6))
+
+    def test_codec_truncation_metadata(self):
+        codec = FoveaCodec(max_len=256, universal_facts=False)
+        long_rec = {
+            "state": "alpha beta gamma delta " * 400,
+            "question": {"type": "noul", "instructions": "Is it long?"},
+            "labels": ["no", "yes"],
+        }
+        *_, orig, trunc = codec.encode_split_with_meta(long_rec, max_len=256)
+        self.assertTrue(trunc)
+        self.assertGreater(orig, 256)
+        short_rec = dict(long_rec, state="short")
+        p, t, _, _, orig2, trunc2 = codec.encode_split_with_meta(short_rec, max_len=256)
+        self.assertFalse(trunc2)
+        self.assertEqual(orig2, len(p) + len(t))
+
+    def test_stability_exit_decision(self):
+        gt = torch.tensor([0.0])
+        # ut1: high confidence exits with confidence_threshold
+        r1, p1 = _exit_decision(torch.tensor([[3.0, 0.0]]), gt, 0, 0.90, 1.0, None, 0.10, True, None)
+        self.assertEqual(r1, "confidence_threshold")
+        self.assertIsNotNone(p1)
+        # ut2: high confidence (pmax ~0.953) but prev_p was uncertain (0.55/0.45 -> KL > 0.10) -> blocked
+        prev_uncertain = torch.tensor([0.55, 0.45])
+        r2_block, _ = _exit_decision(torch.tensor([[3.0, 0.0]]), gt, 1, 0.90, 1.0, None, 0.10, True, prev_uncertain)
+        self.assertIsNone(r2_block)
+        # ut2: high confidence + same argmax + low KL -> exits with confidence_stability
+        prev_close = torch.tensor([0.93, 0.07])
+        r2_ok, _ = _exit_decision(torch.tensor([[3.0, 0.0]]), gt, 1, 0.90, 1.0, None, 0.10, True, prev_close)
+        self.assertEqual(r2_ok, "confidence_stability")
+        # ut2: changed argmax -> blocked even with high confidence
+        prev_flipped = torch.tensor([0.07, 0.93])
+        r2_flip, _ = _exit_decision(torch.tensor([[3.0, 0.0]]), gt, 1, 0.90, 1.0, None, 0.10, True, prev_flipped)
+        self.assertIsNone(r2_flip)
 
 
 class TestAdapterResolution(unittest.TestCase):
