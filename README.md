@@ -88,7 +88,7 @@ Requires Python 3.12–3.13, CUDA 12.8+, and [`uv`](https://docs.astral.sh/uv/):
 uv sync
 ```
 
-Place the trained adapter under `weights/fovea-2.6b/` (see [`weights/README.md`](weights/README.md)). The base model (`ByteDance/Ouro-2.6B`) is downloaded automatically from Hugging Face Hub on first launch.
+Place the trained adapter under `weights/fovea-2.6b/` (see [`weights/README.md`](weights/README.md)) or load it directly from Hugging Face Hub: [`hectormh/fovea-2.6b`](https://huggingface.co/hectormh/fovea-2.6b) (pinned revision `a3862274a7955a9a64cab174ae78263c2efeaafe`). Both the adapter and base model (`ByteDance/Ouro-2.6B`) are downloaded automatically on first launch.
 
 ### 2. Start the `/v1/systemone` Server
 
@@ -100,11 +100,11 @@ uv run fovea serve --host 0.0.0.0 --port 8088
 uv run fovea serve --host 0.0.0.0 --port 8088 --fp8
 
 # Customize default profile, early-exit threshold, prefix-cache budget, or load directly from Hugging Face Hub
-uv run fovea serve --adapter <org>/fovea-2.6b --revision <commit-sha> --profile fovea-adaptive --fp8
+uv run fovea serve --adapter hectormh/fovea-2.6b --revision a3862274a7955a9a64cab174ae78263c2efeaafe --profile fovea-adaptive --fp8
 
-# Or run via Docker (CUDA 12.8 runtime, FP8 enabled by default)
+# Or run via Docker (CUDA 12.8 runtime, FP8 enabled by default, fetches hectormh/fovea-2.6b automatically)
 docker build -t fovea:0.2 .
-docker run --gpus all -p 8088:8088 -e FOVEA_ADAPTER=<org>/fovea-2.6b fovea:0.2
+docker run --gpus all -p 8088:8088 fovea:0.2
 ```
 
 ### 3. Call `/v1/systemone`

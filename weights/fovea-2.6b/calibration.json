@@ -1,0 +1,34 @@
+{
+  "fitted_on": "internal_validation_split",
+  "n_dev": 1001,
+  "temperatures": {
+    "ut1": 0.85,
+    "ut2": 0.85,
+    "ut3": 0.8,
+    "ut4": 0.8
+  },
+  "per_type_temperatures": {
+    "choice": {
+      "ut1": 0.85,
+      "ut2": 0.9,
+      "ut3": 0.8,
+      "ut4": 0.8
+    },
+    "noul": {
+      "ut1": 0.85,
+      "ut2": 0.8,
+      "ut3": 0.8,
+      "ut4": 0.8
+    },
+    "score": {
+      "ut1": 0.8,
+      "ut2": 0.85,
+      "ut3": 0.8,
+      "ut4": 0.8
+    }
+  },
+  "length_alpha": 0.0,
+  "length_pivot": 512,
+  "adaptive_exit_threshold": 0.9,
+  "fast_exit_threshold": 0.85
+}

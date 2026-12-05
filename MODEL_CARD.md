@@ -9,6 +9,8 @@ This model card documents the architecture, training data provenance, anti-conta
 | Component | Specification |
 |---|---|
 | **Base Model** | `ByteDance/Ouro-2.6B` (Apache-2.0, 48 shared Transformer layers, `hidden_size=2048`, 64k RoPE context) |
+| **Weights Repository** | [`hectormh/fovea-2.6b`](https://huggingface.co/hectormh/fovea-2.6b) (pinned revision `a3862274a7955a9a64cab174ae78263c2efeaafe`) |
+| **Code Repository** | [`hectormh88/fovea`](https://github.com/hectormh88/fovea) |
 | **Recurrent Depth** | 1 to 4 native Universal Transformer loops (`48` to `192` effective layers) |
 | **Adaptation** | LoRA (`r=32, alpha=64` across `q/k/v/o/gate/up/down_proj`, merged at load) + compact 32-symbol (`A..Z`, `1..6`) readout head + fine-tuned native `early_exit_gate` |
 | **Early Exit** | True dynamic `break` at loops 1–3 when calibrated max probability `>= exit_threshold` (or via Ouro's native `early_exit_gate`) |

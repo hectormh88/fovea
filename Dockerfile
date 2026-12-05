@@ -3,7 +3,7 @@ FROM nvidia/cuda:12.8.0-runtime-ubuntu24.04
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     UV_LINK_MODE=copy \
-    FOVEA_ADAPTER=weights/fovea-2.6b
+    FOVEA_ADAPTER=hectormh/fovea-2.6b
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl ca-certificates git && \
