@@ -42,7 +42,7 @@ All reported numbers are measured **exclusively on public benchmarks** on a loca
 
 | Benchmark | Coverage | Split / Size | Protocol | Source |
 |---|---|---|---|---|
-| **DecisionBench** | **Full public corpus** | `23,900 / 23,900` rows (`22,700` Applied + `1,200` Reasoning, 43 tasks, 27 families, 28 domains) | Zero-shot (`0` overlap verified) | [HF Dataset](https://huggingface.co/datasets/Hanno-Labs/decision-bench) · [GitHub](https://github.com/Hanno-Labs/decision-bench) |
+| **DecisionBench** | **Full public corpus** | `23,900 / 23,900` rows (`22,700` Applied + `1,200` Reasoning, 43 tasks, 27 families, 28 domains) | Zero-shot (`0` overlap verified); self-reported local evaluation via `scripts/evaluate.py` (4,096-token truncation), not run through the official `Hanno-Labs/decision-bench` harness or leaderboard (repos archived Nov 25, 2026) | [HF Dataset](https://huggingface.co/datasets/Hanno-Labs/decision-bench) · [GitHub](https://github.com/Hanno-Labs/decision-bench) |
 | **JevBench v1 (`en/`)** | **Public English split only** | `231` cases (`48` Easy, `72` Original/Standard, `111` Hard) | One-shot (`0` overlap verified); **private/hidden JevBench v1.5 leaderboard split is not included** and remains for external evaluation by benchmark maintainers | Public `en/` split |
 
 ### Main Results (`bf16` & `FP8`)
