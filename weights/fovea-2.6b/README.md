@@ -94,7 +94,7 @@ All calibration parameters and the adaptive early-exit threshold were fitted str
 
 | Benchmark | Coverage | Split / Size | Notes |
 |---|---|---|---|
-| **DecisionBench** ([HF](https://huggingface.co/datasets/Hanno-Labs/decision-bench) · [GitHub](https://github.com/Hanno-Labs/decision-bench)) | **Full public corpus** | `23,900 / 23,900` rows (`22,700` Applied Suite + `1,200` Reasoning Track) | Zero-shot across all 43 tasks, 27 families, 28 domains |
+| **DecisionBench** ([HF](https://huggingface.co/datasets/Hanno-Labs/decision-bench) · [GitHub](https://github.com/Hanno-Labs/decision-bench)) | **Full public corpus** | `23,900 / 23,900` rows (`22,700` Applied Suite + `1,200` Reasoning Track) | Zero-shot across all 43 tasks, 27 families, 28 domains; self-reported local evaluation via `scripts/evaluate.py` (4,096-token truncation), not run through the official `Hanno-Labs/decision-bench` harness or leaderboard (repos archived Nov 25, 2026) |
 | **JevBench v1 (`en/`)** | **Public English split only** | `231` cases (`48` Easy, `72` Original/Standard, `111` Hard) | One-shot; **does not include the private/hidden JevBench v1.5 leaderboard split** (reserved for external evaluation by benchmark maintainers) |
 
 ### DecisionBench — Full Public Corpus (`n = 23,900`, zero-shot)
@@ -130,6 +130,7 @@ Measured on public DecisionBench document `document-workflow-corporate_lobbying-
 - Context window is truncated to 4,096 tokens (75% head + 25% tail preservation). Very long documents beyond 4k tokens should be chunked upstream.
 - Because `fovea-deep` executes 192 effective Transformer layers, fixed-depth latency (`~86–150 ms` p50 in bf16) is higher than shallow single-pass models; enabling `--fp8`, `fovea-adaptive`, and Prefix Caching reduces latency substantially (`~58–85 ms` p50 single-question, `~2.2×–2.6×` faster on multi-question requests).
 - Deterministic facts cover standard Gregorian dates and common currencies (`$`, `€`, `£`, `¥`, `USD`, `EUR`, `GBP`, `CAD`, `AUD`, `CHF`); domain-specific holiday calendars are not hardcoded.
+- DecisionBench numbers are self-reported local evaluations over the full `23,900`-row public dataset via `scripts/evaluate.py` (with 4,096-token truncation), not official submissions run through the `Hanno-Labs/decision-bench` harness (both `Hanno-Labs/decision-bench` and `Hanno-Labs/decision-bench-results` were archived read-only on Nov 25, 2026).
 - Public JevBench evaluation covers the `231`-case public English split only; private/hidden JevBench v1.5 splits are not accessible locally and require external evaluation by the benchmark maintainers.
 
 ## 8. License & Attribution
